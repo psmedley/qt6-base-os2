@@ -276,6 +276,12 @@ for(ever) {
                     lib_suffixes = $$QMAKE_EXTENSION_SHLIB
                 }
                 candidates =
+                # On OS/2, the CMake build names import libraries <name>_dll.a (which can't be
+                # expressed as an extension), so try that first and fall back to <name>.lib.
+                os2:!contains(MODULE_CONFIG, staticlib) {
+                    for(lib_base, lib_bases): \
+                        candidates += $${lib_prefix}$${lib_base}_dll.a
+                }
                 for(lib_base, lib_bases) {
                     for(lib_suffix, lib_suffixes) {
                         candidates += $${lib_prefix}$${lib_base}.$${lib_suffix}
