@@ -94,12 +94,45 @@ struct statx { mode_t stx_mode; };      // dummy
 
 QT_BEGIN_NAMESPACE
 
+// Native paths use '\\' on OS/2 (QFileSystemEntry::resolveNativeFilePath() converts them with
+// QDir::toNativeSeparators), while LIBC accepts both separators. Code below that splits native
+// paths must therefore treat both as separators there.
+static inline bool isNativeSeparator(char c)
+{
+#ifdef Q_OS_OS2
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+static inline qsizetype lastNativeSeparator(const QByteArray &path)
+{
+#ifdef Q_OS_OS2
+    return qMax(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+#else
+    return path.lastIndexOf('/');
+#endif
+}
+
+// Whether removing the last character of \a path would leave a bare drive ("X:\\" -> "X:"),
+// which refers to the current directory of that drive rather than its root.
+static inline bool isDriveRootPath(const QByteArray &path)
+{
+#ifdef Q_OS_OS2
+    return path.size() == 3 && path.at(1) == ':';
+#else
+    Q_UNUSED(path);
+    return false;
+#endif
+}
+
 using namespace Qt::StringLiterals;
 
 static QByteArray &removeTrailingSlashes(QByteArray &path)
 {
     // Darwin doesn't support trailing /'s, so remove for everyone
-    while (path.size() > 1 && path.endsWith('/'))
+    while (path.size() > 1 && isNativeSeparator(path.back()) && !isDriveRootPath(path))
         path.chop(1);
 
     return path;
@@ -1240,9 +1273,9 @@ bool QFileSystemEngine::fillMetaData(const QFileSystemEntry &entry, QFileSystemM
         // avoid memory allocation for the QString result.
         qsizetype lastSlash = nativeFilePath.size();
 
-        while (lastSlash && nativeFilePath.at(lastSlash - 1) == '/')
+        while (lastSlash && isNativeSeparator(nativeFilePath.at(lastSlash - 1)))
             --lastSlash;        // skip ending slashes
-        while (lastSlash && nativeFilePath.at(lastSlash - 1) != '/')
+        while (lastSlash && !isNativeSeparator(nativeFilePath.at(lastSlash - 1)))
             --lastSlash;        // skip non-slashes
         --lastSlash;            // point to the slash or -1 if no slash
 
@@ -1408,8 +1441,8 @@ static QSystemError createDirectoryWithParents(const QByteArray &path, mode_t mo
     if (result.errorCode != ENOENT)
         return result;
 
-    qsizetype slash = path.lastIndexOf('/');
-    while (slash > 0 && path[slash - 1] == '/')
+    qsizetype slash = lastNativeSeparator(path);
+    while (slash > 0 && isNativeSeparator(path[slash - 1]))
         --slash;
 
     if (slash < 1)
