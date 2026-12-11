@@ -37,6 +37,13 @@ function(qt_internal_setup_public_platform_target)
         target_link_libraries(Platform INTERFACE log)
     endif()
 
+    # On OS/2, use high memory and link against LIBCx, as the os2-g++ mkspec does.
+    # LIBCx must be linked to executables, too, for its mmap() to work in DLLs.
+    if(OS2)
+        target_link_options(Platform INTERFACE "-Zhigh-mem")
+        target_link_libraries(Platform INTERFACE cx)
+    endif()
+
     if (QT_FEATURE_stdlib_libcpp)
         target_compile_options(Platform INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>")
         set(libc_link_option "-stdlib=libc++")
