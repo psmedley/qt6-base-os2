@@ -397,7 +397,7 @@ endif()
 
 if(QT_FEATURE_stack_protector)
     target_compile_options(PlatformCommonInternal INTERFACE -fstack-protector-strong)
-    if(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+    if(CMAKE_SYSTEM_NAME STREQUAL "SunOS" OR OS2)
         target_link_libraries(PlatformCommonInternal INTERFACE ssp)
     endif()
 endif()
