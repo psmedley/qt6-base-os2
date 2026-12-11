@@ -114,7 +114,11 @@ struct QSystemSemaphoreOS2
     void cleanHandle(QSystemSemaphorePrivate *self);
     bool modifySemaphore(QSystemSemaphorePrivate *self, int count);
 
+#ifdef Q_OS_OS2
     HEV semaphore;
+#else
+    unsigned long semaphore; // HEV is ULONG on OS/2
+#endif
 
 };
 
