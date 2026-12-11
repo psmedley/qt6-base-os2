@@ -24,6 +24,11 @@
 #  include "qt_windows.h"
 #endif
 
+#ifndef CCHMAXPATH
+// From <os2.h>. OS/2 keys are computed on the other platforms, too.
+#  define CCHMAXPATH 260
+#endif
+
 #if QT_CONFIG(sharedmemory) || QT_CONFIG(systemsemaphore)
 
 QT_BEGIN_NAMESPACE
