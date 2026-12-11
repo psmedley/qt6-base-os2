@@ -164,7 +164,11 @@ public:
     bool attach(QSharedMemoryPrivate *self, QSharedMemory::AccessMode mode);
     bool detach(QSharedMemoryPrivate *self);
 
+#ifdef Q_OS_OS2
     HEV semaphore;
+#else
+    unsigned long semaphore; // HEV is ULONG on OS/2
+#endif
 };
 
 class Q_AUTOTEST_EXPORT QSharedMemoryPrivate : public QObjectPrivate
