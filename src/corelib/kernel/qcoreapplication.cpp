@@ -192,7 +192,8 @@ QString QCoreApplicationPrivate::appName() const
     QString applicationName;
 #ifdef Q_OS_DARWIN
     applicationName = infoDictionaryStringProperty(QStringLiteral("CFBundleName"));
-#elif defined(Q_OS_OS2)
+#elif defined(Q_OS_OS2) && !defined(QT_BOOTSTRAPPED)
+    // Note: applicationFilePath() isn't available in bootstrapped tools (they use argv[0] below)
     applicationName = QCoreApplication::applicationFilePath();
     if (!applicationName.isEmpty())
         applicationName = QFileInfo(applicationName).completeBaseName();
