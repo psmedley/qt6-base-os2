@@ -538,7 +538,6 @@ static QString relocatablePrefixFromQt()
     // where libqt6core.so would be.
     prefixPath = QStringLiteral("/");
 #elif defined(Q_OS_OS2)
-    Q_UNUSED(usageMode);
     // TODO implement dladdr in LIBCn, see https://github.com/bitwiseworks/libc/issues/104
     HMODULE hmod;
     if (!DosQueryModFromEIP(&hmod, NULL, 0, NULL, NULL, (ULONG)&QLibraryInfo::isDebugBuild)) {
