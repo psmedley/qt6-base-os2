@@ -503,7 +503,12 @@ void blockUnixSignals()
     for (int signo : fatalSignals)
         sigdelset(&set, signo);
 
+#ifdef Q_OS_OS2
+    // The OS/2 port doesn't use pthreads; kLIBC's signal mask is per thread
+    sigprocmask(SIG_BLOCK, &set, nullptr);
+#else
     pthread_sigmask(SIG_BLOCK, &set, nullptr);
+#endif
 }
 
 static std::string_view unixSignalCodeToName(int signo, int code) noexcept
