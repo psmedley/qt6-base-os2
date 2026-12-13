@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "qohosinputmethodproxy.h"
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 #include <QtCore/private/qstringconverter_p.h>
 #include <algorithm>
 #include <codecvt>
 #include <locale>
 #include <qarkui/qarkuiutils.h>
-#include <qohosplugincore.h>
 #include <qohosutils.h>
 
 QT_BEGIN_NAMESPACE
@@ -315,11 +315,11 @@ std::shared_ptr<void> QOhosInputMethodProxy::registerCallbacks(
         registerTextEditorProxyCallback(
             textEditorProxy.get(),
             Q_OHOS_NAMED_FUNC(::OH_TextEditorProxy_SetSetPreviewTextFunc),
-            [weakClientCallbacks](const char16_t *text, std::size_t length, std::int32_t, std::int32_t) {
+            [weakClientCallbacks](const char16_t *text, std::size_t length, std::int32_t start, std::int32_t end) {
                 std::u16string utf16Text(text, length);
                 callInQtThread(
                     weakClientCallbacks, &QOhosInputMethodProxy::ClientCallbacks::onInsertPreviewText,
-                    convertUtf16ToUtf8(utf16Text));
+                    convertUtf16ToUtf8(utf16Text), start, end);
                 return 0;
             }));
 
@@ -340,8 +340,9 @@ QOhosInputMethodProxy::QOhosInputMethodProxy(
     , m_textAroundCursor(std::make_shared<QOhosMutexProtectedValue<TextAroundCursor>>())
 {
     auto weakClientCallbacks = QtOhos::makeWeakPtr(clientCallbacks);
-    m_jsScopeData = QtOhos::evalInJsThread(
-        [&](auto &) -> std::shared_ptr<JsScopeData> {
+    m_optJsScopeData.emplace();
+    bool attachedSuccessfully = QOhosJsThreadGateway::eval(
+        [&](auto &) {
             auto textEditorProxyData = std::make_shared<JsScopeData::JsTextEditorProxyData>();
             auto textEditorProxy = makeTextEditorProxy();
             auto callbacksRegistrationHandle = registerCallbacks(
@@ -353,24 +354,26 @@ QOhosInputMethodProxy::QOhosInputMethodProxy(
             auto inputMethodProxy = tryMakeInputMethodProxy(textEditorProxy, attachOptions);
             if (!inputMethodProxy) {
                 qOhosPrintfError("%s: inputMethodProxy is nullptr!", Q_FUNC_INFO);
-                return nullptr;
+                return false;
             }
 
-            return QtOhos::makeProxyWithJsThreadDeleter(
-                QtOhos::moveToSharedPtr(
-                    JsScopeData {
-                        .textEditorProxy = textEditorProxy,
-                        .textEditorProxyData = textEditorProxyData,
-                        .inputMethodProxy = inputMethodProxy,
-                        .callbacksRegistrationHandle = callbacksRegistrationHandle,
-                    }));
+            **m_optJsScopeData = JsScopeData {
+                .textEditorProxy = textEditorProxy,
+                .textEditorProxyData = textEditorProxyData,
+                .inputMethodProxy = inputMethodProxy,
+                .callbacksRegistrationHandle = callbacksRegistrationHandle,
+            };
+
+            return true;
         },
         Q_FUNC_INFO);
+    if (!attachedSuccessfully)
+        m_optJsScopeData.reset();
 }
 
 bool QOhosInputMethodProxy::hasAttachedSuccessfully()
 {
-    return m_jsScopeData != nullptr;
+    return m_optJsScopeData.has_value();
 }
 
 void QOhosInputMethodProxy::showTextInput(::InputMethod_RequestKeyboardReason requestKeyboardReason)
@@ -380,9 +383,9 @@ void QOhosInputMethodProxy::showTextInput(::InputMethod_RequestKeyboardReason re
         return;
     }
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &) {
-            if (m_jsScopeData->textEditorProxyData->textInputShown) {
+    QOhosJsThreadGateway::runAndWait(
+        [&](QOhosJsState &) {
+            if ((*m_optJsScopeData)->textEditorProxyData->textInputShown) {
                 qOhosPrintfDebug("%s: text input already shown, skip showing it again", Q_FUNC_INFO);
                 return;
             }
@@ -392,9 +395,9 @@ void QOhosInputMethodProxy::showTextInput(::InputMethod_RequestKeyboardReason re
 
             ::InputMethod_ErrorCode errcode = QArkUi::callArkUi(
                 Q_OHOS_NAMED_FUNC(::OH_InputMethodProxy_ShowTextInput),
-                m_jsScopeData->inputMethodProxy.get(),
+                (*m_optJsScopeData)->inputMethodProxy.get(),
                 attachOptions.get());
-            m_jsScopeData->textEditorProxyData->textInputShown = errcode == ::InputMethod_ErrorCode::IME_ERR_OK;
+            (*m_optJsScopeData)->textEditorProxyData->textInputShown = errcode == ::InputMethod_ErrorCode::IME_ERR_OK;
             if (errcode != ::InputMethod_ErrorCode::IME_ERR_OK)
                 qOhosPrintfError("%s: OH_InputMethodProxy_ShowTextInput failed!", Q_FUNC_INFO);
         },
@@ -409,11 +412,11 @@ void QOhosInputMethodProxy::notifyConfigurationChange(
         return;
     }
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait(
+        [&](QOhosJsState &) {
             ::InputMethod_ErrorCode errcode = QArkUi::callArkUi(
                 Q_OHOS_NAMED_FUNC(::OH_InputMethodProxy_NotifyConfigurationChange),
-                m_jsScopeData->inputMethodProxy.get(),
+                (*m_optJsScopeData)->inputMethodProxy.get(),
                 enterKeyType, textInputType);
             if (errcode != ::InputMethod_ErrorCode::IME_ERR_OK)
                 qOhosPrintfError("%s: OH_InputMethodProxy_NotifyConfigurationChange failed!", Q_FUNC_INFO);
@@ -433,13 +436,13 @@ void QOhosInputMethodProxy::notifyCursorUpdate(const QRectF &cursorRect)
     double width = cursorRect.width();
     double height = cursorRect.height();
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait(
+        [&](QOhosJsState &) {
             auto ohCursorInfo = makeCursorInfo(x, y, width, height);
 
             ::InputMethod_ErrorCode errcode = QArkUi::callArkUi(
                 Q_OHOS_NAMED_FUNC(::OH_InputMethodProxy_NotifyCursorUpdate),
-                m_jsScopeData->inputMethodProxy.get(), ohCursorInfo.get());
+                (*m_optJsScopeData)->inputMethodProxy.get(), ohCursorInfo.get());
             if (errcode != ::InputMethod_ErrorCode::IME_ERR_OK)
                 qOhosPrintfError("%s: OH_InputMethodProxy_NotifyCursorUpdate failed!", Q_FUNC_INFO);
         },
@@ -453,11 +456,11 @@ void QOhosInputMethodProxy::notifySelectionChange(std::u16string text, int start
         return;
     }
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait(
+        [&](QOhosJsState &) {
             ::InputMethod_ErrorCode errcode = QArkUi::callArkUi(
                 Q_OHOS_NAMED_FUNC(::OH_InputMethodProxy_NotifySelectionChange),
-                m_jsScopeData->inputMethodProxy.get(), &text[0], text.size(), start, end);
+                (*m_optJsScopeData)->inputMethodProxy.get(), &text[0], text.size(), start, end);
             if (errcode != ::InputMethod_ErrorCode::IME_ERR_OK)
                 qOhosPrintfError(
                     "%s: OH_InputMethodProxy_NotifySelectionChange failed with error code: %d", Q_FUNC_INFO,

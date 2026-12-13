@@ -5,14 +5,22 @@
 
 #include "qandroidplatformwindow.h"
 #include "androidbackendregister.h"
+#include "qandroideventdispatcher.h"
 #include "qandroidplatformscreen.h"
 
 #include "androidjnimain.h"
 
 #include <qguiapplication.h>
 #include <qpa/qwindowsysteminterface.h>
+#include <qthread.h>
 #include <private/qhighdpiscaling_p.h>
 #include <private/qjnihelpers_p.h>
+
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+
+#include <memory>
+#include <optional>
 
 QT_BEGIN_NAMESPACE
 
@@ -27,8 +35,7 @@ Q_DECLARE_JNI_CLASS(QtWindowInsetsController, "org/qtproject/qt/android/QtWindow
 
 QAndroidPlatformWindow::QAndroidPlatformWindow(QWindow *window)
     : QPlatformWindow(window), m_nativeQtWindow(nullptr),
-      m_surfaceContainerType(SurfaceContainer::TextureView), m_nativeParentQtWindow(nullptr),
-      m_androidSurfaceObject(nullptr)
+      m_surfaceContainerType(SurfaceContainer::TextureView), m_nativeParentQtWindow(nullptr)
 {
     if (window->surfaceType() == QSurface::RasterSurface)
         window->setSurfaceType(QSurface::OpenGLSurface);
@@ -99,11 +106,10 @@ void QAndroidPlatformWindow::initialize()
 
 QAndroidPlatformWindow::~QAndroidPlatformWindow()
 {
-    const auto guard = destructionGuard();
+    releaseSurface();
     if (window()->isTopLevel())
         platformScreen()->removeWindow(this);
 }
-
 
 void QAndroidPlatformWindow::lower()
 {
@@ -120,7 +126,7 @@ void QAndroidPlatformWindow::raise()
         m_nativeParentQtWindow.callMethod<void>("bringChildToFront", nativeViewId());
         return;
     }
-    updateSystemUiVisibility(window()->windowStates(), window()->flags());
+    applySystemUi(window()->windowStates(), window()->flags());
     platformScreen()->raise(this);
 }
 
@@ -136,23 +142,67 @@ void QAndroidPlatformWindow::setSafeAreaMargins(const QMargins safeMargins)
 
 void QAndroidPlatformWindow::setGeometry(const QRect &rect)
 {
-    if (!isEmbeddingContainer()) {
-        Q_ASSERT(m_nativeQtWindow.isValid());
-
-        jint x = 0;
-        jint y = 0;
-        jint w = -1;
-        jint h = -1;
-        if (!rect.isNull()) {
-            x = rect.x();
-            y = rect.y();
-            w = rect.width();
-            h = rect.height();
-        }
-        m_nativeQtWindow.callMethod<void>("setGeometry", x, y, w, h);
-    }
-
     QWindowSystemInterface::handleGeometryChange(window(), rect);
+    updateDerivedSafeAreaMargins();
+    updateNativeWindow(window()->isVisible());
+}
+
+bool QAndroidPlatformWindow::isChildOfQtWindow() const
+{
+    // The shell gives a safe area only to top-level windows and windows
+    // embedded in a native view. Qt derives it for any other window.
+    const QWindow *parent = window()->parent();
+    return parent && parent->handle()
+            && !static_cast<const QAndroidPlatformWindow *>(parent->handle())->isForeignWindow();
+}
+
+void QAndroidPlatformWindow::updateDerivedSafeAreaMargins()
+{
+    if (isChildOfQtWindow()) {
+        // Clipped child edges cannot add to the parent's unsafe area.
+        const auto *parent = static_cast<const QAndroidPlatformWindow *>(window()->parent()->handle());
+        const QMargins parentMargins = parent->safeAreaMargins();
+        const QSize parentSize = parent->geometry().size();
+        const QRect rect = geometry();
+        const QMargins margins(
+                qBound(0, parentMargins.left() - rect.x(), parentMargins.left()),
+                qBound(0, parentMargins.top() - rect.y(), parentMargins.top()),
+                qBound(0, parentMargins.right() - (parentSize.width() - rect.x() - rect.width()),
+                       parentMargins.right()),
+                qBound(0, parentMargins.bottom() - (parentSize.height() - rect.y() - rect.height()),
+                       parentMargins.bottom()));
+        if (margins != m_safeAreaMargins) {
+            m_safeAreaMargins = margins;
+            QWindowSystemInterface::handleSafeAreaMarginsChanged(window());
+        }
+    }
+    for (QObject *object : window()->children()) {
+        auto *child = qobject_cast<QWindow *>(object);
+        if (child && child->handle())
+            static_cast<QAndroidPlatformWindow *>(child->handle())->updateDerivedSafeAreaMargins();
+    }
+}
+
+void QAndroidPlatformWindow::updateNativeWindow(bool visible)
+{
+    if (isEmbeddingContainer())
+        return;
+    // A maximized or full screen window fills the root layout, so Android
+    // resizes it in the pass that rotates, before its Surface is redrawn.
+    const bool fillsLayout = window()->isTopLevel()
+            && window()->windowStates() & (Qt::WindowMaximized | Qt::WindowFullScreen);
+    const QRect rect = fillsLayout ? QRect() : geometry();
+    jint x = 0;
+    jint y = 0;
+    jint w = -1;
+    jint h = -1;
+    if (!rect.isNull()) {
+        x = rect.x();
+        y = rect.y();
+        w = rect.width();
+        h = rect.height();
+    }
+    m_nativeQtWindow.callMethod<void>("updateWindow", x, y, w, h, visible);
 }
 
 void QAndroidPlatformWindow::setVisible(bool visible)
@@ -166,8 +216,9 @@ void QAndroidPlatformWindow::setVisible(bool visible)
         } else {
             const Qt::WindowStates states = window()->windowStates();
             const Qt::WindowFlags flags = window()->flags();
-            updateSystemUiVisibility(states, flags);
-            if (states & Qt::WindowFullScreen || flags & Qt::ExpandedClientAreaHint)
+            applySystemUi(states, flags);
+            if (states & Qt::WindowFullScreen
+                    || ((states & Qt::WindowMaximized) && (flags & Qt::ExpandedClientAreaHint)))
                 setGeometry(platformScreen()->geometry());
             else if (states & Qt::WindowMaximized)
                 setGeometry(platformScreen()->availableGeometry());
@@ -175,12 +226,20 @@ void QAndroidPlatformWindow::setVisible(bool visible)
         }
     }
 
-    m_nativeQtWindow.callMethod<void>("setVisible", visible);
+    if (visible && !isEmbeddingContainer()) {
+        const bool onTop = window()->flags() & Qt::WindowStaysOnTopHint;
+        const bool isOpaque = !format().hasAlpha()
+                && qFuzzyCompare(window()->opacity(), qreal(1.0));
+        m_nativeQtWindow.callMethod<void>("configureSurface", onTop, isOpaque,
+                                          m_surfaceContainerType);
+    }
+    updateNativeWindow(visible);
 
     if (geometry().isEmpty() || screen()->availableGeometry().isEmpty())
         return;
 
     QPlatformWindow::setVisible(visible);
+    sendChildExposeEvents();
 }
 
 void QAndroidPlatformWindow::setWindowState(Qt::WindowStates state)
@@ -188,7 +247,9 @@ void QAndroidPlatformWindow::setWindowState(Qt::WindowStates state)
     QPlatformWindow::setWindowState(state);
 
     if (window()->isVisible())
-        updateSystemUiVisibility(state, window()->flags());
+        applySystemUi(state, window()->flags());
+    // Whether the window fills the root layout depends on the state.
+    updateNativeWindow(window()->isVisible());
 }
 
 void QAndroidPlatformWindow::setWindowFlags(Qt::WindowFlags flags)
@@ -196,7 +257,7 @@ void QAndroidPlatformWindow::setWindowFlags(Qt::WindowFlags flags)
     QPlatformWindow::setWindowFlags(flags);
 
     if (window()->isVisible())
-        updateSystemUiVisibility(window()->windowStates(), flags);
+        applySystemUi(window()->windowStates(), flags);
 }
 
 void QAndroidPlatformWindow::setParent(const QPlatformWindow *window)
@@ -220,6 +281,7 @@ void QAndroidPlatformWindow::setParent(const QPlatformWindow *window)
         m_nativeParentQtWindow = QJniObject();
         platformScreen()->addWindow(this);
     }
+    updateDerivedSafeAreaMargins();
 }
 
 WId QAndroidPlatformWindow::winId() const
@@ -247,22 +309,68 @@ void QAndroidPlatformWindow::requestActivateWindow()
         QWindowSystemInterface::handleFocusWindowChanged(window(), Qt::ActiveWindowFocusReason);
 }
 
-void QAndroidPlatformWindow::updateSystemUiVisibility(Qt::WindowStates states, Qt::WindowFlags flags)
+namespace {
+// The extended system UI modes Qt can take ownership of. Plain "normal" is not
+// a mode Qt owns, it is the absence of ownership, represented by an empty
+// optional, so window state the app manages itself is never touched by Qt.
+enum class SystemUiMode { Expanded, FullScreen };
+
+std::optional<SystemUiMode> systemUiModeFor(Qt::WindowStates states, Qt::WindowFlags flags)
+{
+    if (states & Qt::WindowFullScreen)
+        return SystemUiMode::FullScreen;
+    if (flags & Qt::ExpandedClientAreaHint)
+        return SystemUiMode::Expanded;
+    return std::nullopt;
+}
+
+// The mode Qt currently owns for the activity window, only ever touched on the
+// gui thread. Empty means Qt owns nothing and leaves the system UI to the app.
+std::optional<SystemUiMode> g_ownedSystemUiMode;
+
+void applySystemUiMode(std::optional<SystemUiMode> mode)
+{
+    g_ownedSystemUiMode = mode;
+
+    auto iface = qGuiApp->nativeInterface<QNativeInterface::QAndroidApplication>();
+    iface->runOnAndroidMainThread([mode, iface]() {
+        using namespace QtJniTypes;
+        auto activity = iface->context().object<Activity>();
+        if (mode == SystemUiMode::FullScreen)
+            QtWindowInsetsController::callStaticMethod("showFullScreen", activity);
+        else if (mode == SystemUiMode::Expanded)
+            QtWindowInsetsController::callStaticMethod("showExpanded", activity);
+        else
+            QtWindowInsetsController::callStaticMethod("showNormal", activity);
+    });
+}
+} // unnamed namespace
+
+void QAndroidPlatformWindow::applySystemUi(Qt::WindowStates states, Qt::WindowFlags flags)
 {
     const bool isNonRegularWindow = flags & (Qt::Popup | Qt::Dialog | Qt::Sheet) & ~Qt::Window;
-    if (!isNonRegularWindow) {
-        auto iface = qGuiApp->nativeInterface<QNativeInterface::QAndroidApplication>();
-        iface->runOnAndroidMainThread([=]() {
-            using namespace QtJniTypes;
-            auto activity = iface->context().object<Activity>();
-            if (states & Qt::WindowFullScreen)
-                QtWindowInsetsController::callStaticMethod("showFullScreen", activity);
-            else if (flags & Qt::ExpandedClientAreaHint)
-                QtWindowInsetsController::callStaticMethod("showExpanded", activity);
-            else
-                QtWindowInsetsController::callStaticMethod("showNormal", activity);
-        });
-    }
+    if (isNonRegularWindow)
+        return;
+
+    const std::optional<SystemUiMode> mode = systemUiModeFor(states, flags);
+    if (mode != g_ownedSystemUiMode)
+        applySystemUiMode(mode);
+}
+
+void QAndroidPlatformWindow::applySystemUiNative(JNIEnv *env, jobject object)
+{
+    Q_UNUSED(env)
+    Q_UNUSED(object)
+
+    if (!qGuiApp)
+        return;
+
+    // Some lifecycle events reset window state on the OS side. Re-assert the
+    // mode Qt owns, if any. When Qt owns nothing the app keeps its own state.
+    QMetaObject::invokeMethod(qGuiApp, [] {
+        if (g_ownedSystemUiMode)
+            applySystemUiMode(g_ownedSystemUiMode);
+    });
 }
 
 void QAndroidPlatformWindow::updateFocusedEditText()
@@ -272,7 +380,13 @@ void QAndroidPlatformWindow::updateFocusedEditText()
 
 bool QAndroidPlatformWindow::isExposed() const
 {
-    return qApp->applicationState() > Qt::ApplicationHidden
+    // Not exposed until Android provides a Surface, so QRhi never starts
+    // without a GPU surface. A child is on screen only while its parent is.
+    const QWindow *parent = window()->parent();
+    const auto state = qApp->applicationState();
+    return m_surfaceValid
+            && (!parent || !parent->handle() || parent->handle()->isExposed())
+            && (state == Qt::ApplicationInactive || state == Qt::ApplicationActive)
             && window()->isVisible()
             && !window()->geometry().isEmpty();
 }
@@ -284,52 +398,133 @@ void QAndroidPlatformWindow::applicationStateChanged(Qt::ApplicationState)
         region = QRect(QPoint(), geometry().size());
 
     QWindowSystemInterface::handleExposeEvent(window(), region);
+    sendChildExposeEvents();
     QWindowSystemInterface::flushWindowSystemEvents();
 }
 
-void QAndroidPlatformWindow::createSurface()
+void QAndroidPlatformWindow::sendChildExposeEvents() const
 {
-    const bool windowStaysOnTop = bool(window()->flags() & Qt::WindowStaysOnTopHint);
-    const bool isOpaque = !format().hasAlpha() && qFuzzyCompare(window()->opacity(), qreal(1.0));
+    // Child exposure depends on this window's, so it changes with it.
+    for (QObject *object : window()->children()) {
+        auto *child = qobject_cast<QWindow *>(object);
+        if (!child || !child->handle())
+            continue;
+        auto *platformChild = static_cast<QAndroidPlatformWindow *>(child->handle());
+        QRegion region;
+        if (platformChild->isExposed())
+            region = QRect(QPoint(), platformChild->geometry().size());
+        QWindowSystemInterface::handleExposeEvent(child, region);
+        platformChild->sendChildExposeEvents();
+    }
+}
 
-    m_nativeQtWindow.callMethod<void>("createSurface", windowStaysOnTop, 32, isOpaque,
-                                      m_surfaceContainerType);
-    m_androidSurfaceCreated = true;
+void QAndroidPlatformWindow::ensureNativeWindow()
+{
+    if (m_nativeWindow || QThread::currentThread() != qApp->thread())
+        return;
+    if (!m_nativeQtWindow.isValid())
+        return;
+    // Ask Java for the Surface directly instead of waiting for the queued
+    // surfaceCreated, which would re-enter user code from inside makeCurrent().
+    auto surface = m_nativeQtWindow.callMethod<QtJniTypes::Surface>("getSurface");
+    if (surface.isValid() && surface.callMethod<jboolean>("isValid")) {
+        if (ANativeWindow *native = ANativeWindow_fromSurface(
+                    QJniEnvironment::getJniEnv(), surface.object())) {
+            m_nativeWindow = native;
+        }
+    }
+}
+
+void QAndroidPlatformWindow::onSurfaceCreated(QtJniTypes::Surface surface)
+{
+    qCDebug(lcQpaWindow) << "onSurfaceCreated() for windowId" << m_nativeViewId;
+    if (isForeignWindow() || isEmbeddingContainer() || !surface.isValid())
+        return;
+
+    ANativeWindow *native = ANativeWindow_fromSurface(QJniEnvironment::getJniEnv(),
+                                                      surface.object());
+    if (!native) {
+        qCWarning(lcQpaWindow) << "ANativeWindow_fromSurface returned null for windowId"
+                               << m_nativeViewId;
+        return;
+    }
+
+    if (native == m_nativeWindow) {
+        // Already fetched by ensureNativeWindow() or re-sent by
+        // Android, so keep the GPU surface and drop the extra reference.
+        ANativeWindow_release(native);
+    } else {
+        if (m_nativeWindow) {
+            // New Surface without a surfaceDestroyed. Release the old GPU
+            // surface first, else eglCreateWindowSurface() hits EGL_BAD_ALLOC.
+            QPlatformSurfaceEvent surfaceEvent(QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+            QGuiApplication::sendEvent(window(), &surfaceEvent);
+            releaseSurface();
+        }
+        m_nativeWindow = native;
+
+        // Pairs with SurfaceAboutToBeDestroyed. QWidget recreates its native
+        // state (winId) only on SurfaceCreated.
+        QPlatformSurfaceEvent surfaceEvent(QPlatformSurfaceEvent::SurfaceCreated);
+        QGuiApplication::sendEvent(window(), &surfaceEvent);
+    }
+
+    m_surfaceValid = true;
+
+    // Without a non-empty expose the QWindow never becomes exposed and
+    // renders nothing.
+    QWindowSystemInterface::handleExposeEvent(window(),
+                                              QRegion(QRect(QPoint(), geometry().size())));
+    sendChildExposeEvents();
+}
+
+void QAndroidPlatformWindow::onRedrawNeeded()
+{
+    qCDebug(lcQpaWindow) << "onRedrawNeeded() for windowId" << m_nativeViewId;
+    // Synchronous, so the frame for the current size is done when this returns.
+    if (isExposed()) {
+        QWindowSystemInterface::handleExposeEvent<QWindowSystemInterface::SynchronousDelivery>(
+                window(), QRegion(QRect(QPoint(), geometry().size())));
+    }
+}
+
+void QAndroidPlatformWindow::onSurfaceDestroyed()
+{
+    qCDebug(lcQpaWindow) << "onSurfaceDestroyed() for windowId" << m_nativeViewId;
+    if (isForeignWindow() || isEmbeddingContainer())
+        return;
+
+    // Unexpose first so the scene graph stops scheduling frames and doesn't
+    // rebuild its swapchain against the missing surface.
+    m_surfaceValid = false;
+    QWindowSystemInterface::handleExposeEvent<QWindowSystemInterface::SynchronousDelivery>(
+            window(), QRegion());
+    sendChildExposeEvents();
+
+    // Returns once the scene graph released its swapchain, so the render thread
+    // no longer uses the GPU surface.
+    QPlatformSurfaceEvent surfaceEvent(QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+    QGuiApplication::sendEvent(window(), &surfaceEvent);
+
+    releaseSurface();
+}
+
+void QAndroidPlatformWindow::releaseSurface()
+{
+    destroyWindowSurface();
+    if (m_nativeWindow) {
+        ANativeWindow_release(m_nativeWindow);
+        m_nativeWindow = nullptr;
+    }
 }
 
 void QAndroidPlatformWindow::destroySurface()
 {
-    if (m_androidSurfaceCreated) {
+    releaseSurface();
+    // Embedding containers never construct the Java window, so there is
+    // nothing to destroy.
+    if (m_nativeQtWindow.isValid())
         m_nativeQtWindow.callMethod<void>("destroySurface");
-        m_androidSurfaceCreated = false;
-    }
-}
-
-void QAndroidPlatformWindow::onSurfaceChanged(QtJniTypes::Surface surface)
-{
-    lockSurface();
-    const bool surfaceIsValid = surface.isValid();
-    qCDebug(lcQpaWindow) << "onSurfaceChanged(): valid Surface received" << surfaceIsValid;
-    m_androidSurfaceObject = surface;
-    if (surfaceIsValid) {
-        // wait until we have a valid surface to draw into
-        m_surfaceWaitCondition.wakeOne();
-    } else {
-        clearSurface();
-    }
-
-    sendExpose();
-
-    unlockSurface();
-}
-
-void QAndroidPlatformWindow::sendExpose() const
-{
-    QRect availableGeometry = screen()->availableGeometry();
-    if (!geometry().isNull() && !availableGeometry.isNull()) {
-        QWindowSystemInterface::handleExposeEvent(window(),
-                                                  QRegion(QRect(QPoint(), geometry().size())));
-    }
 }
 
 bool QAndroidPlatformWindow::blockedByModal() const
@@ -345,27 +540,76 @@ bool QAndroidPlatformWindow::isEmbeddingContainer() const
     return !QtAndroid::isQtApplication() && window()->isTopLevel();
 }
 
-void QAndroidPlatformWindow::setSurface(JNIEnv *env, jobject object, jint windowId,
-                                        QtJniTypes::Surface surface)
+QAndroidPlatformWindow *QAndroidPlatformWindow::findWindowById(jint windowId)
+{
+    const QList<QWindow*> windows = qGuiApp->allWindows();
+    for (QWindow *w : windows) {
+        if (!w->handle())
+            continue;
+        auto *pw = static_cast<QAndroidPlatformWindow *>(w->handle());
+        if (pw->nativeViewId() == windowId)
+            return pw;
+    }
+    return nullptr;
+}
+
+void QAndroidPlatformWindow::surfaceCreated(JNIEnv *env, jobject object, jint windowId,
+                                            QtJniTypes::Surface surface)
 {
     Q_UNUSED(env)
     Q_UNUSED(object)
-
     if (!qGuiApp)
         return;
+    // Queued, not blocking, so the Android UI thread keeps compositing.
+    // Blocking here showed black bands flickering during transitions.
+    QJniObject keepalive(surface);
+    QMetaObject::invokeMethod(qApp, [windowId, keepalive]() {
+        if (auto *pw = findWindowById(windowId))
+            pw->onSurfaceCreated(QtJniTypes::Surface(keepalive));
+    }, Qt::QueuedConnection);
+}
 
-    const QList<QWindow*> windows = qGuiApp->allWindows();
-    for (QWindow * window : windows) {
-        if (!window->handle())
-            continue;
-        QAndroidPlatformWindow *platformWindow =
-                                static_cast<QAndroidPlatformWindow *>(window->handle());
-        const auto guard = platformWindow->destructionGuard();
-        if (!platformWindow->m_androidSurfaceCreated)
-            continue;
-        if (platformWindow->nativeViewId() == windowId)
-            platformWindow->onSurfaceChanged(surface);
+void QAndroidPlatformWindow::surfaceRedrawNeeded(JNIEnv *env, jobject object, jint windowId,
+                                                QtJniTypes::Runnable drawingFinished)
+{
+    Q_UNUSED(env)
+    Q_UNUSED(object)
+    QJniObject finished(drawingFinished);
+    // A parked Qt thread can't draw, and Android must not wait for it.
+    if (!qGuiApp || (QtAndroid::blockEventLoopsWhenSuspended()
+                     && QAndroidEventDispatcherStopper::stopped())) {
+        finished.callMethod<void>("run");
+        return;
     }
+    // Android keeps the old frame until drawingFinished runs, which may happen
+    // on any thread, so no wait here.
+    QMetaObject::invokeMethod(qApp, [windowId, finished]() {
+        if (auto *pw = findWindowById(windowId))
+            pw->onRedrawNeeded();
+        finished.callMethod<void>("run");
+    }, Qt::QueuedConnection);
+}
+
+void QAndroidPlatformWindow::surfaceDestroyed(JNIEnv *env, jobject object, jint windowId,
+                                             QtJniTypes::Runnable surfaceReleased)
+{
+    Q_UNUSED(env)
+    Q_UNUSED(object)
+    QJniObject released(surfaceReleased);
+    const auto finish = [released] {
+        if (released.isValid())
+            released.callMethod<void>("run");
+    };
+    if (!qGuiApp) {
+        finish();
+        return;
+    }
+    // Keep the producer alive until GUI-thread teardown, including after resume.
+    QMetaObject::invokeMethod(qApp, [windowId, finish]() {
+        if (auto *pw = findWindowById(windowId))
+            pw->onSurfaceDestroyed();
+        finish();
+    }, Qt::QueuedConnection);
 }
 
 void QAndroidPlatformWindow::windowFocusChanged(JNIEnv *env, jobject object,
@@ -373,19 +617,22 @@ void QAndroidPlatformWindow::windowFocusChanged(JNIEnv *env, jobject object,
 {
     Q_UNUSED(env)
     Q_UNUSED(object)
-    QWindow* window = QtAndroid::windowFromId(windowId);
-    if (!window) {
-        qCWarning(lcQpaWindow,
-            "windowFocusChanged event received for non-existing window %d", windowId);
+    if (!qGuiApp)
         return;
-    }
-
-    if (focus) {
-        QWindowSystemInterface::handleFocusWindowChanged(window);
-    } else if (!focus && window == qGuiApp->focusWindow()) {
-        // Clear focus if current window has lost focus
-        QWindowSystemInterface::handleFocusWindowChanged(nullptr);
-    }
+    // Queued like the surface handlers, so focus never arrives before the
+    // surface state it depends on. Handling it inline broke QQuickWidget focus.
+    QMetaObject::invokeMethod(qApp, [windowId, focus]() {
+        QWindow *window = QtAndroid::windowFromId(windowId);
+        if (!window) {
+            qCWarning(lcQpaWindow,
+                "windowFocusChanged event received for non-existing window %d", windowId);
+            return;
+        }
+        if (focus)
+            QWindowSystemInterface::handleFocusWindowChanged(window);
+        else if (window == qGuiApp->focusWindow())
+            QWindowSystemInterface::handleFocusWindowChanged(nullptr);
+    }, Qt::QueuedConnection);
 }
 
 void QAndroidPlatformWindow::safeAreaMarginsChanged(JNIEnv *env, jobject object,
@@ -400,30 +647,23 @@ void QAndroidPlatformWindow::safeAreaMarginsChanged(JNIEnv *env, jobject object,
     if (!insets.isValid())
         return;
 
-    QAndroidPlatformWindow *pWindow = nullptr;
-    for (QWindow *window : qGuiApp->allWindows()) {
-        if (!window->handle())
-            continue;
-        QAndroidPlatformWindow *pw = static_cast<QAndroidPlatformWindow *>(window->handle());
-        if (pw->nativeViewId() == id) {
-            pWindow = pw;
-            break;
+    const QMargins safeMargins(insets.getField<int>("left"),
+                               insets.getField<int>("top"),
+                               insets.getField<int>("right"),
+                               insets.getField<int>("bottom"));
+
+    // Queued so margins stay ordered with the geometry events they belong to.
+    QMetaObject::invokeMethod(qApp, [id, safeMargins]() {
+        QAndroidPlatformWindow *pw = findWindowById(id);
+        // A child of a Qt window derives its margins, the layout can be stale.
+        if (!pw || pw->isChildOfQtWindow())
+            return;
+        if (safeMargins != pw->safeAreaMargins()) {
+            pw->setSafeAreaMargins(safeMargins);
+            QWindowSystemInterface::handleSafeAreaMarginsChanged(pw->window());
         }
-    }
-
-    if (!pWindow)
-        return;
-
-    QMargins safeMargins = QMargins(
-                insets.getField<int>("left"),
-                insets.getField<int>("top"),
-                insets.getField<int>("right"),
-                insets.getField<int>("bottom"));
-
-    if (safeMargins != pWindow->safeAreaMargins()) {
-        pWindow->setSafeAreaMargins(safeMargins);
-        QWindowSystemInterface::handleSafeAreaMarginsChanged(pWindow->window());
-    }
+        pw->updateDerivedSafeAreaMargins();
+    }, Qt::QueuedConnection);
 }
 
 static void updateWindows(JNIEnv *env, jobject object)
@@ -454,53 +694,29 @@ static void updateWindows(JNIEnv *env, jobject object)
 }
 Q_DECLARE_JNI_NATIVE_METHOD(updateWindows)
 
-/*
-    Due to calls originating from Android, it is possible for native methods to
-    try to manipulate any given instance of QAndroidPlatformWindow when it is
-    already being destroyed. So we use this to guard against that. It is called
-    in the destructor, and should also be called in any function registered to
-    be called from java that may touch an instance of QAndroidPlatformWindow.
- */
-QMutexLocker<QMutex> QAndroidPlatformWindow::destructionGuard()
-{
-    return QMutexLocker(&m_destructionMutex);
-}
-
-Q_CONSTINIT static QBasicAtomicInt g_surfacesCounter = Q_BASIC_ATOMIC_INITIALIZER(0);
-
-int QAndroidPlatformWindow::surfacesCount()
-{
-    return g_surfacesCounter.loadRelaxed();
-}
-
-void QAndroidPlatformWindow::incrementSurfacesCount()
-{
-    g_surfacesCounter.fetchAndAddRelaxed(1);
-}
-
-void QAndroidPlatformWindow::decrementSurfacesCount()
-{
-    int cur = g_surfacesCounter.loadRelaxed();
-    while (true) {
-        if (cur == 0)
-            return;
-
-        if (g_surfacesCounter.testAndSetRelaxed(cur, cur - 1))
-            return;
-    }
-}
-
 bool QAndroidPlatformWindow::registerNatives(QJniEnvironment &env)
 {
     if (!env.registerNativeMethods(QtJniTypes::Traits<QtJniTypes::QtWindow>::className(),
             {
                 Q_JNI_NATIVE_METHOD(updateWindows),
-                Q_JNI_NATIVE_SCOPED_METHOD(setSurface, QAndroidPlatformWindow),
+                Q_JNI_NATIVE_SCOPED_METHOD(surfaceCreated, QAndroidPlatformWindow),
+                Q_JNI_NATIVE_SCOPED_METHOD(surfaceRedrawNeeded, QAndroidPlatformWindow),
+                Q_JNI_NATIVE_SCOPED_METHOD(surfaceDestroyed, QAndroidPlatformWindow),
                 Q_JNI_NATIVE_SCOPED_METHOD(windowFocusChanged, QAndroidPlatformWindow),
                 Q_JNI_NATIVE_SCOPED_METHOD(safeAreaMarginsChanged, QAndroidPlatformWindow)
             })) {
         qCCritical(lcQpaWindow) << "RegisterNatives failed for"
                                 << QtJniTypes::Traits<QtJniTypes::QtWindow>::className();
+        return false;
+    }
+
+    if (!env.registerNativeMethods(
+            QtJniTypes::Traits<QtJniTypes::QtWindowInsetsController>::className(),
+            {
+                Q_JNI_NATIVE_SCOPED_METHOD(applySystemUiNative, QAndroidPlatformWindow)
+            })) {
+        qCCritical(lcQpaWindow) << "RegisterNatives failed for"
+                << QtJniTypes::Traits<QtJniTypes::QtWindowInsetsController>::className();
         return false;
     }
     return true;

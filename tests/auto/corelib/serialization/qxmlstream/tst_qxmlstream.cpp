@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
 
 
+#include <QtCore/qdebug.h>
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -14,10 +15,15 @@
 #include <QVarLengthArray>
 #include <QXmlStreamReader>
 #include <QBuffer>
+#include <QtCore/qscopeguard.h>
 #include <QStack>
 #include <private/qzipreader_p.h>
 
 #include "qc14n.h"
+
+#include <QtCore/qxpfunctional.h>
+#include <map>
+#include <variant>
 
 using namespace Qt::StringLiterals;
 
@@ -577,6 +583,7 @@ public:
 private slots:
     void initTestCase();
     void cleanupTestCase();
+    void addDataWarnsWhenDeviceIsSet();
     void compareCompiles();
     void runTestSuite();
     void reportFailures() const;
@@ -587,6 +594,8 @@ private slots:
     void testReader_data() const;
     void reportSuccess() const;
     void reportSuccess_data() const;
+    void requestingDeclarationsWithinDTD_data() const;
+    void requestingDeclarationsWithinDTD() const;
     void writerHangs() const;
     void writerAutoFormattingWithComments() const;
     void writerAutoFormattingWithTabs() const;
@@ -631,6 +640,10 @@ private slots:
     void garbageInXMLPrologDefaultCodec() const;
     void garbageInXMLPrologUTF8Explicitly() const;
     void clear() const;
+    void clearReallyResets_data() const;
+    void clearReallyResets() const;
+    void clearReallyResetsDtdInformation_data() const;
+    void clearReallyResetsDtdInformation() const;
     void checkCommentIndentation() const;
     void checkCommentIndentation_data() const;
     void crashInXmlStreamReader() const;
@@ -658,7 +671,14 @@ private slots:
     void readElementTextDeepNesting() const;
 
 private:
+    using Actions = std::map<
+            QXmlStreamReader::TokenType,
+            qxp::function_ref<void(QXmlStreamReader &) const>
+        >;
+
     static QByteArray readFile(const QString &filename);
+    static QByteArray dumpTokenStream(QXmlStreamReader &r, Actions actions = {});
+
     void entityExpansionLimitImpl(const QString &xml, QXmlStreamEntityResolver *resolver = nullptr) const;
 
     QTemporaryDir m_tempDir;
@@ -698,6 +718,68 @@ void tst_QXmlStream::initTestCase()
 
 void tst_QXmlStream::cleanupTestCase()
 {
+}
+
+void tst_QXmlStream::addDataWarnsWhenDeviceIsSet()
+{
+    using V = std::variant<
+            QString,
+            QByteArray,
+            QStringView,
+            QLatin1StringView,
+            QUtf8StringView,
+            QByteArrayView,
+            const char *
+        >;
+
+    const QString xml = u"<?xml version=\"1.0\"?><doc/>"_s;
+    const QByteArray raw = xml.toLatin1();
+
+    V inputs[] = {
+        xml,
+        raw,
+        QStringView{xml},
+        QLatin1StringView{raw},
+        QUtf8StringView{raw},
+        QByteArrayView{raw},
+        raw.data(),
+    };
+
+    //
+    // GIVEN: A QXmlStreamReader with a device set
+    //
+
+    QBuffer b;
+    QVERIFY(b.open(QBuffer::OpenModeFlag::ReadOnly));
+    QXmlStreamReader r(&b);
+
+    //
+    // WHEN: Calling addData() with a complete XML document
+    //
+
+    const auto callAddData = [&r](auto &&input) { r.addData(std::forward<decltype(input)>(input)); };
+
+    //
+    // THEN: addData() warns and doesn't add the data
+    //
+
+    constexpr char warning[] = "QXmlStreamReader: addData() with device()";
+
+    // lvalues
+    for (const V &input : inputs) {
+        QTest::ignoreMessage(QtWarningMsg, warning);
+        std::visit(callAddData, input);
+        QCOMPARE(r.readNext(), QXmlStreamReader::TokenType::Invalid);
+        QCOMPARE(r.error(), QXmlStreamReader::Error::PrematureEndOfDocumentError);
+    }
+
+    // rvalues
+    for (V &input : inputs) {
+        QTest::ignoreMessage(QtWarningMsg, warning);
+        std::visit(callAddData, std::move(input));
+        QCOMPARE(r.readNext(), QXmlStreamReader::TokenType::Invalid);
+        QCOMPARE(r.error(), QXmlStreamReader::Error::PrematureEndOfDocumentError);
+    }
 }
 
 void tst_QXmlStream::compareCompiles()
@@ -813,6 +895,11 @@ QByteArray tst_QXmlStream::readFile(const QString &filename)
     QXmlStreamReader reader;
 
     reader.setDevice(&file);
+    return dumpTokenStream(reader);
+}
+
+QByteArray tst_QXmlStream::dumpTokenStream(QXmlStreamReader &reader, Actions actions)
+{
     QByteArray outarray;
     QTextStream writer(&outarray);
     // We always want UTF-8, and not what the system picks up.
@@ -820,6 +907,10 @@ QByteArray tst_QXmlStream::readFile(const QString &filename)
 
     while (!reader.atEnd()) {
         const auto tok = reader.readNext();
+
+        if (const auto it = actions.find(tok); it != actions.end())
+            it->second(reader);
+
         writer << reader.tokenString() << '(';
 
         // Accessors shared by several token types; asked after the switch so
@@ -1005,6 +1096,85 @@ void tst_QXmlStream::testReader_data() const
                 << dir.filePath(filename)
                 << dir.filePath(reference);
     }
+}
+
+void tst_QXmlStream::requestingDeclarationsWithinDTD_data() const
+{
+    QTest::addColumn<QString>("xml");
+    QTest::addColumn<QXmlStreamReader::TokenType>("askAt");
+
+    // Two declarations, then a token delivered from inside the still-open
+    // internal subset, then two more. Asking at that token reports the first
+    // two and discards them, so the DTD token reports only the last two.
+    {
+        constexpr auto xml = "<!DOCTYPE doc ["
+                             "<!NOTATION n1 PUBLIC 'p1'>"
+                             "<!ENTITY e1 SYSTEM 's1' NDATA n1>"
+                             "%1"
+                             "<!NOTATION n2 PUBLIC 'p2'>"
+                             "<!ENTITY e2 SYSTEM 's2' NDATA n2>"
+                             "]><doc/>"_L1;
+        QTest::newRow("pi-in-dtd")
+                << xml.arg("<?pi?>"_L1)
+                << QXmlStreamReader::TokenType::ProcessingInstruction;
+        QTest::newRow("comment-in-dtd")
+                << xml.arg("<!-- c -->"_L1)
+                << QXmlStreamReader::TokenType::Comment;
+    }
+
+    // Asking also clears parameterEntityHash, so the %pe; that follows no
+    // longer resolves and the entity it would have declared goes missing:
+    QTest::newRow("parameter-entity-after-pi")
+            << R"(<!DOCTYPE doc [)"
+               R"(<!ENTITY % pe "<!ENTITY x 'X'>">)"
+               R"(<?pi?>)"
+               R"(%pe;)"
+               R"(]><doc>&x;</doc>)"
+            << QXmlStreamReader::TokenType::ProcessingInstruction;
+
+    // Same clear, but here the token we ask at *is* the expansion of %pe;, so
+    // the hash goes away while entityReferenceStack still holds a frame
+    // borrowing from it. The next readNext() then reduces entity_done, looks
+    // the name up in the emptied hash and dereferences the end iterator:
+    // Q_ASSERT(it != reference.hash->end()) in debug builds, undefined
+    // behaviour in release ones.
+    QTest::newRow("pi-from-parameter-entity")
+            << "<!DOCTYPE doc [<!ENTITY % pe '<?pi data?>'> %pe; ]><doc/>)"
+            << QXmlStreamReader::TokenType::ProcessingInstruction;
+}
+
+void tst_QXmlStream::requestingDeclarationsWithinDTD() const
+{
+    QFETCH(const QString, xml);
+    QFETCH(const QXmlStreamReader::TokenType, askAt);
+
+    //
+    // GIVEN: two readers that parse the same XML
+    //
+
+    QXmlStreamReader control, subject;
+    control.addData(xml);
+    subject.addData(xml);
+
+    const QByteArray expected = dumpTokenStream(control);
+
+    //
+    // WHEN: one of them is asked for the DTD's declarations before the DTD is
+    //       complete
+    //
+
+    const QByteArray actual = dumpTokenStream(subject, {
+            {askAt, [](QXmlStreamReader &r) {
+                         (void)r.notationDeclarations();
+                         (void)r.entityDeclarations();
+                     }},
+        });
+
+    //
+    // THEN: the two token streams don't differ
+    //
+
+    QCOMPARE(actual, expected);
 }
 
 void tst_QXmlStream::addExtraNamespaceDeclarations()
@@ -2277,6 +2447,251 @@ void tst_QXmlStream::clear() const
         reader.readNext();
     }
     QCOMPARE(reader.tokenType(), QXmlStreamReader::EndDocument);
+}
+
+void tst_QXmlStream::clearReallyResets_data() const
+{
+    QTest::addColumn<int>("limit");
+    // 1st document:
+    QTest::addColumn<QString>("xml1");
+    QTest::addColumn<QXmlStreamReader::Error>("err1");
+    // 2nd document
+    QTest::addColumn<QString>("xml2");
+
+    auto row = [](const char *tag,
+                  int limit,
+                  const QString &xml1,
+                  const QString &xml2,
+                  QXmlStreamReader::Error err1 = QXmlStreamReader::Error::NotWellFormedError)
+    {
+        QTest::addRow("%s", tag) << limit << xml1 << err1 << xml2;
+    };
+
+    {
+        // The 1st document abandons a parse in the middle of an entity
+        // expansion. The 2nd one then expands its own entity twice: each
+        // expansion fits the budget on its own -- a fresh reader parses the
+        // document happily -- but the shared reader charges the two of them to
+        // one budget instead of giving each a full one, and rejects the second:
+
+        constexpr auto xml =
+                "<?xml version='1.0'?>"
+                "<!DOCTYPE doc [<!ENTITY %1 '%2'>]>"
+                "<doc>&%1;&%1;</doc>"_L1;
+
+        row("expansion-budget-resets-after-each-entity",
+            20,
+            xml.arg("e1"_L1, "&na;"_L1),
+            xml.arg("e2"_L1, "123456789012345"_L1));
+    }
+    {
+        // If the entityLength is leaked, the first entity gets a reduced
+        // expansion limit:
+
+        constexpr auto xml =
+                "<?xml version='1.0'?>"
+                "<!DOCTYPE doc [<!ENTITY %1 '%2'>]>"
+                "<doc>&%1;</doc>"_L1;
+
+        row("expansion-budget-resets-after-clear",
+            9,
+            xml.arg("e1"_L1, "&unknown;"_L1),
+            xml.arg("e2"_L1, "123456789"_L1));
+    }
+    {
+        // If entityHash is not reset, the first document overrides the second
+        // document's entity declarations:
+
+        constexpr auto xml =
+                "<?xml version='1.0'?>"
+                "<!DOCTYPE doc [<!ENTITY e '%1'>]>"
+                "<doc>&e;</doc>"_L1;
+
+        constexpr auto value1 = "1"_L1;
+        constexpr auto value2 = "2"_L1;
+
+        row("entities-dont-leak-across-documents",
+            64, // doesn't matter
+            xml.arg(value1),
+            xml.arg(value2),
+            QXmlStreamReader::Error::NoError);
+    }
+    {
+        // Ditto entityHash, but for parameterEntityHash:
+
+        constexpr auto xml =
+                R"(<?xml version='1.0'?>)"
+                R"(<!DOCTYPE doc [<!ENTITY % pe "<!ENTITY x '%1'>"> %pe; ]>)"
+                R"(<doc>&x;</doc>)"_L1;
+
+        constexpr auto value1 = "1"_L1;
+        constexpr auto value2 = "2"_L1;
+
+        row("parameter-entities-dont-leak-across-documents",
+            64, // doesn't matter
+            xml.arg(value1),
+            xml.arg(value2),
+            QXmlStreamReader::Error::NoError);
+    }
+    {
+        // If dtdAttributes is not reset, attribute default values would be
+        // injected into the second document:
+
+        row("dtd-attributes-dont-leak-across-documents",
+            64, // doesn't matter
+            u"<!DOCTYPE e [<!ATTLIST e a CDATA 'v'>]><e/>"_s, // parsed as <e a='v'/>
+            u"<e/>"_s, // no DOCTYPE at all                   // parsed as <e/>
+            QXmlStreamReader::Error::NoError);
+    }
+}
+
+static QString readAllText(QXmlStreamReader &reader)
+{
+    QString result;
+    while (!reader.atEnd()) {
+        switch (reader.readNext()) {
+        case QXmlStreamReader::TokenType::Characters:
+            result += reader.text();
+            break;
+        case QXmlStreamReader::TokenType::StartElement: {
+            const auto attrs = reader.attributes();
+            for (const auto &attr : attrs)
+                result += attr.value();
+            break;
+        }
+        default:
+            ;
+        }
+    }
+    return result;
+}
+
+void tst_QXmlStream::clearReallyResets() const
+{
+    QFETCH(const int, limit);
+    // 1st document
+    QFETCH(const QString, xml1);
+    QFETCH(const QXmlStreamReader::Error, err1);
+    // 2nd document
+    QFETCH(const QString, xml2);
+
+    //
+    // GIVEN: a reader shared between two documents
+    //
+
+    QXmlStreamReader r;
+    r.setEntityExpansionLimit(limit);
+
+    //
+    // WHEN: clear()ing the reader after parsing the first document
+    //
+
+    r.addData(xml1);
+    while (!r.atEnd())
+        r.readNext();
+    QCOMPARE(r.error(), err1);
+
+    r.clear();
+
+    //
+    // THEN: the second document parses like in a fresh reader
+    //
+
+    QXmlStreamReader fresh;
+    fresh.setEntityExpansionLimit(limit);
+    fresh.addData(xml2);
+
+    r.addData(xml2);
+
+    QCOMPARE(readAllText(r), readAllText(fresh));
+    QCOMPARE(r.error(), fresh.error());
+    QCOMPARE(r.errorString(), fresh.errorString());
+}
+
+void tst_QXmlStream::clearReallyResetsDtdInformation_data() const
+{
+    QTest::addColumn<bool>("queryDeclarationsFirst");
+    QTest::addColumn<QByteArray>("xml1");
+    QTest::addColumn<QByteArray>("xml2");
+
+    // The first document has various DTD declarations:
+    const QByteArray xml1 =
+            "<?xml version='1.0'?>"
+            "<!DOCTYPE DOC PUBLIC '-//Dummy//DTD Dummy 1.0//EN' 'http://example.invalid/dummy.dtd'"
+            " ["
+            "  <!NOTATION png SYSTEM 'viewer'>"
+            "  <!ENTITY pic SYSTEM 'pic.png' NDATA png>"
+            "  <!ENTITY e 'dummy'>"
+            " ]>"
+            "<DOC><a/></DOC>";
+
+    // The second document either has no DOCTYPE at all (so no DTD token is
+    // reported, and nothing overwrites stale state), or one without any
+    // declarations (so resolveDtd() runs, but has nothing new to add).
+    const QByteArray noDtd =
+            "<?xml version='1.0'?>"
+            "<DOC><a/></DOC>";
+    const QByteArray emptyDtd =
+            "<?xml version='1.0'?>"
+            "<!DOCTYPE DOC>"
+            "<DOC><a/></DOC>";
+
+    // The accessors for the raw declaration stacks resolve lazily, so test
+    // both with and without having called them for the first document:
+    QTest::addRow("no-dtd,lazy")        << false << xml1 << noDtd;
+    QTest::addRow("no-dtd,resolved")    << true  << xml1 << noDtd;
+    QTest::addRow("empty-dtd,lazy")     << false << xml1 << emptyDtd;
+    QTest::addRow("empty-dtd,resolved") << true  << xml1 << emptyDtd;
+}
+
+void tst_QXmlStream::clearReallyResetsDtdInformation() const
+{
+    QFETCH(const bool, queryDeclarationsFirst);
+    QFETCH(const QByteArray, xml1);
+    QFETCH(const QByteArray, xml2);
+
+    //
+    // GIVEN: Two XML documents and a reader that has parsed the first one
+    //
+
+    QXmlStreamReader r;
+    r.addData(xml1);
+    while (!r.atEnd()) {
+        if (r.readNext() == QXmlStreamReader::DTD && queryDeclarationsFirst) {
+            QVERIFY(!r.entityDeclarations().isEmpty());
+            QVERIFY(!r.notationDeclarations().isEmpty());
+        }
+    }
+    QVERIFY(!r.hasError());
+
+    //
+    // WHEN: clear()ing the reader and parsing the second document
+    //
+
+    r.clear();
+    r.addData(xml2);
+
+    //
+    // THEN: no information from the first document's DTD is visible, at any token
+    //
+
+    QVERIFY(r.entityDeclarations().isEmpty());
+    QVERIFY(r.notationDeclarations().isEmpty());
+    QCOMPARE(r.dtdName(), ""_L1);
+    QCOMPARE(r.dtdPublicId(), ""_L1);
+    QCOMPARE(r.dtdSystemId(), ""_L1);
+
+    while (!r.atEnd()) {
+        [[maybe_unused]]
+        const auto tok = r.readNext();
+        auto printOnFail = qScopeGuard([&] { qDebug() << "failed at" << r.tokenString(); });
+        QVERIFY(r.entityDeclarations().isEmpty());
+        QVERIFY(r.notationDeclarations().isEmpty());
+        QCOMPARE(r.dtdPublicId(), ""_L1);
+        QCOMPARE(r.dtdSystemId(), ""_L1);
+        printOnFail.dismiss();
+    }
+    QVERIFY(!r.hasError());
 }
 
 void tst_QXmlStream::checkCommentIndentation_data() const

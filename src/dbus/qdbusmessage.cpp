@@ -156,7 +156,7 @@ DBusMessage *QDBusMessagePrivate::toDBusMessage(const QDBusMessage &message, QDB
                 return nullptr;
             if (!QDBusUtil::checkObjectPath(d_ptr->path, QDBusUtil::EmptyNotAllowed, error))
                 return nullptr;
-            if (!QDBusUtil::checkInterfaceName(d_ptr->interface, QDBusUtil::EmptyAllowed, error))
+            if (!QDBusUtil::checkInterfaceName(d_ptr->interface, QDBusUtil::EmptyNotAllowed, error))
                 return nullptr;
             if (!QDBusUtil::checkMemberName(d_ptr->name, QDBusUtil::EmptyNotAllowed, error, "method"))
                 return nullptr;
@@ -164,6 +164,7 @@ DBusMessage *QDBusMessagePrivate::toDBusMessage(const QDBusMessage &message, QDB
 
         msg = q_dbus_message_new_signal(d_ptr->path.toUtf8(), d_ptr->interface.toUtf8(),
                                         d_ptr->name.toUtf8());
+        q_dbus_message_set_auto_start(msg, d_ptr->autoStartService);
         q_dbus_message_set_destination(msg, data(d_ptr->service.toUtf8()));
         break;
     }

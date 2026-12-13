@@ -424,8 +424,8 @@ void QWidget::setAutoFillBackground(bool enabled)
             steals the mouse events.
         \li  mouseDoubleClickEvent() is called when the user double-clicks in
             the widget. If the user double-clicks, the widget receives a mouse
-            press event, a mouse release event, (a mouse click event,) a second
-            mouse press, this event and finally a second mouse release event.
+            press event, a mouse release event, this event instead of a second
+            mouse press event, and finally a second mouse release event.
             (Some mouse move events may also be
             received if the mouse is not held steady during this operation.) It
             is \e{not possible} to distinguish a click from a double-click
@@ -7424,8 +7424,8 @@ QByteArray QWidget::saveGeometry() const
    to be on its top.
 
    If the size of \a restoredGeometry exceeds \a availableGeometry, its height and width
-   will be resized to be two pixels smaller than \a availableGeometry. An exact match would
-   be full screen.
+   will be resized to fit into \a availableGeometry, with the height reduced by
+   \a frameHeight.
 
    If at least one edge of \a restoredGeometry is outside \a availableGeometry,
    \a restoredGeometry will be moved
@@ -7442,12 +7442,11 @@ void QWidgetPrivate::checkRestoredGeometry(const QRect &availableGeometry, QRect
     // compare with restored geometry's height increased by frameHeight
     const int height = restoredGeometry->height() + frameHeight;
 
-    // Step 1: Resize if necessary:
-    // make height / width 2px smaller than screen, because an exact match would be fullscreen
+    // Step 1: Resize if necessary, corrected for frame height
     if (availableGeometry.height() <= height)
-        restoredGeometry->setHeight(availableGeometry.height() - 2 - frameHeight);
+        restoredGeometry->setHeight(availableGeometry.height() - frameHeight);
     if (availableGeometry.width() <= restoredGeometry->width())
-        restoredGeometry->setWidth(availableGeometry.width() - 2);
+        restoredGeometry->setWidth(availableGeometry.width());
 
     // Step 2: Move if necessary:
     // Construct a rectangle from restored Geometry adjusted by frameHeight
@@ -7460,19 +7459,19 @@ void QWidgetPrivate::checkRestoredGeometry(const QRect &availableGeometry, QRect
     // (size is correct, but at least one edge is off screen)
 
     // Top out of bounds => move down
-    if (restored.top() <= availableGeometry.top()) {
-        restoredGeometry->moveTop(availableGeometry.top() + 1 + frameHeight);
-    } else if (restored.bottom() >= availableGeometry.bottom()) {
+    if (restored.top() < availableGeometry.top()) {
+        restoredGeometry->moveTop(availableGeometry.top() + frameHeight);
+    } else if (restored.bottom() > availableGeometry.bottom()) {
         // Bottom out of bounds => move up
-        restoredGeometry->moveBottom(availableGeometry.bottom() - 1);
+        restoredGeometry->moveBottom(availableGeometry.bottom());
     }
 
     // Left edge out of bounds => move right
-    if (restored.left() <= availableGeometry.left()) {
-        restoredGeometry->moveLeft(availableGeometry.left() + 1);
-    } else if (restored.right() >= availableGeometry.right()) {
+    if (restored.left() < availableGeometry.left()) {
+        restoredGeometry->moveLeft(availableGeometry.left());
+    } else if (restored.right() > availableGeometry.right()) {
         // Right edge out of bounds => move left
-        restoredGeometry->moveRight(availableGeometry.right() - 1);
+        restoredGeometry->moveRight(availableGeometry.right());
     }
 }
 
@@ -9557,14 +9556,21 @@ void QWidget::mouseReleaseEvent(QMouseEvent *event)
     This event handler, for event \a event, can be reimplemented in a
     subclass to receive mouse double click events for the widget.
 
-    The default implementation calls mousePressEvent().
+    The double click event replaces the second mouse press event of a
+    double click. The widget receives a mouse press event, a mouse
+    release event, the double click event, and a second mouse release
+    event.
 
-    \note The widget will also receive mouse press and mouse release
-    events in addition to the double click event. And if another widget
-    that overlaps this widget disappears in response to press or
-    release events, then this widget will only receive the double click
-    event. It is up to the developer to ensure that the application
-    interprets these events correctly.
+    The default implementation calls mousePressEvent(), so a widget that
+    doesn't reimplement this function handles the second click as an
+    ordinary press. If you reimplement this function and also need to
+    react to every press, either call the base implementation or handle
+    the event as a press yourself.
+
+    \note If another widget that overlaps this widget disappears in
+    response to press or release events, then this widget will only
+    receive the double click event. It is up to the developer to ensure
+    that the application interprets these events correctly.
 
     \sa mousePressEvent(), mouseReleaseEvent(), mouseMoveEvent(),
     event(), QMouseEvent
@@ -9716,7 +9722,7 @@ void QWidget::focusInEvent(QFocusEvent *)
     \fn void QWidget::focusOutEvent(QFocusEvent *event)
 
     This event handler can be reimplemented in a subclass to receive
-    keyboard focus events (focus lost) for the widget. The events is
+    keyboard focus events (focus lost) for the widget. The event is
     passed in the \a event parameter.
 
     A widget normally must setFocusPolicy() to something other than

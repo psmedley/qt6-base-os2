@@ -28,6 +28,7 @@
 #include <QtGui/private/qappleiconengine_p.h>
 #include <QtGui/qpa/qplatformfontdatabase.h>
 #include <QtGui/qpa/qplatformtheme.h>
+#include <QtGui/qpa/qplatformwindow_p.h>
 
 #include <QtWidgets/private/qstyleanimation_p.h>
 #include <QtWidgets/private/qmainwindowlayout_p.h>
@@ -294,6 +295,10 @@ static const int closeButtonSize = 14;
 static const qreal closeButtonCornerRadius = 2.0;
 #endif // QT_CONFIG(tabbar)
 
+// Geometry of the bezel an NSTextField draws with Liquid Glass. The same
+// values apply to all control sizes.
+static const qreal textFieldBezelCornerRadius = 4.0;
+
 #if QT_CONFIG(accessibility) // This ifdef to avoid "unused function" warning.
 QBrush brushForToolButton(bool isOnKeyWindow)
 {
@@ -306,7 +311,6 @@ QBrush brushForToolButton(bool isOnKeyWindow)
     return isOnKeyWindow ? QColor(0, 0, 0, 28) : QColor(0, 0, 0, 21);
 }
 #endif // QT_CONFIG(accessibility)
-
 
 static const int headerSectionArrowHeight = 6;
 static const int headerSectionSeparatorInset = 2;
@@ -752,8 +756,8 @@ static QString qt_mac_removeMnemonics(const QString &original)
 static bool qt_macWindowMainWindow(const QWidget *window)
 {
     if (QWindow *w = window->windowHandle()) {
-        if (w->handle()) {
-            if (NSWindow *nswindow = static_cast<NSWindow*>(QGuiApplication::platformNativeInterface()->nativeResourceForWindow(QByteArrayLiteral("nswindow"), w))) {
+        if (auto *cocoaWindow = w->nativeInterface<QNativeInterface::Private::QCocoaWindow>()) {
+            if (NSWindow *nswindow = cocoaWindow->view().window) {
                 return [nswindow isMainWindow];
             }
         }
@@ -1259,13 +1263,20 @@ void QMacStylePrivate::drawFocusRing(QPainter *p, const QRectF &targetRect, int 
     case SegmentedControl_Middle:
     case TextField: {
         auto innerRect = targetRect;
+        qreal innerRadius = 0.0;
         if (cw.type == Button_SquareButton)
             innerRect = cw.adjustedControlFrame(targetRect.adjusted(hMargin, vMargin, -hMargin, -vMargin));
-        if (cw.type == TextField)
+        if (cw.type == TextField) {
             innerRect = innerRect.adjusted(hMargin, vMargin, -hMargin, -vMargin).adjusted(0.5, 0.5, -0.5, -0.5);
+            if (qt_apple_runningWithLiquidGlass())
+                innerRadius = textFieldBezelCornerRadius - 0.5;
+        }
         const auto outerRect = innerRect.adjusted(-focusRingWidth, -focusRingWidth, focusRingWidth, focusRingWidth);
-        const auto outerRadius = focusRingWidth;
-        focusRingPath.addRect(innerRect);
+        const auto outerRadius = innerRadius + focusRingWidth;
+        if (innerRadius > 0.0)
+            focusRingPath.addRoundedRect(innerRect, innerRadius, innerRadius);
+        else
+            focusRingPath.addRect(innerRect);
         focusRingPath.addRoundedRect(outerRect, outerRadius, outerRadius);
         break;
     }
@@ -3505,8 +3516,8 @@ void QMacStyle::drawPrimitive(PrimitiveElement pe, const QStyleOption *opt, QPai
             return cs == QStyleHelper::SizeSmall ? 0.5 : 0.0;
         } ();
         d->drawNSViewInRect(tb, opt->rect, p, ^(CGContextRef ctx, const CGRect &rect) {
-            CGContextTranslateCTM(ctx, 0, vOffset);
-            [tb.cell drawInteriorWithFrame:rect inView:tb];
+            CGContextTranslateCTM(ctx, rect.origin.x, rect.origin.y + vOffset);
+            [tb.cell drawInteriorWithFrame:tb.bounds inView:tb];
         });
         break; }
     case PE_FrameFocusRect:
@@ -3568,9 +3579,7 @@ void QMacStyle::drawPrimitive(PrimitiveElement pe, const QStyleOption *opt, QPai
                     // longer use the bezeled native cell to render it faithfully, so we
                     // fall back to a plain border and paint the (custom) background
                     // color ourselves below.
-                    NSColor *sysColor = [NSColor.textBackgroundColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-                    const QColor defaultColor = QColor::fromRgbF(sysColor.redComponent, sysColor.greenComponent,
-                                                                  sysColor.blueComponent, sysColor.alphaComponent);
+                    const QColor defaultColor = qt_mac_toQColor(NSColor.textBackgroundColor);
                     hasCustomBackground = bgColor != defaultColor;
                 }
                 tf.bezeled = YES;
@@ -3606,11 +3615,12 @@ void QMacStyle::drawPrimitive(PrimitiveElement pe, const QStyleOption *opt, QPai
                     }
 
                     CGRect fixedRect = rect;
-                    if (qt_apple_runningWithLiquidGlass()) {
-                        // The text edit cell is drawn with a little offset to the left and
+                    if (qt_apple_runningWithLiquidGlass() && tf.bezeled) {
+                        // Bezeled text edit cells are drawn with a little offset to the left and
                         // the size increase compared to the 'rect' we want it to be drawn in. As a
                         // result, the cell's 'outline' is clipped away. Adjusting the rectangle
                         // for this, so that it's inside the clip rect, as it was before Tahoe.
+                        // This is not the case for non-bezeled/square rect cells.
                         fixedRect = CGRectInset(rect, 1., 1.);
                     }
                     [tf.cell drawWithFrame:fixedRect inView:tf];

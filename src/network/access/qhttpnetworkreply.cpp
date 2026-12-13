@@ -423,6 +423,14 @@ qint64 QHttpNetworkReplyPrivate::readStatus(QIODevice *socket)
             fragment.clear();
             return -1;
         }
+
+        // parseStatus() rejects reason phrases longer than MAX_REASON_PHRASE_SIZE anyway,
+        // so anything beyond that plus a generous allowance for the rest of the line
+        // can never be valid.
+        if (fragment.size() > HeaderConstants::MAX_REASON_PHRASE_SIZE + 64) {
+            fragment.clear();
+            return -1;
+        }
     } while (haveRead == 1);
 
     return bytes;
@@ -457,6 +465,12 @@ qint64 QHttpNetworkReplyPrivate::readHeader(QIODevice *socket)
         } else {
             fragment.append(c);
             bytes++;
+
+            // Enforce the total header size limit while accumulating.
+            if (fragment.size() > parser.maxRawHeaderSize()) {
+                fragment.clear();
+                return -1;
+            }
 
             if (c == '\n') {
                 // check for possible header endings. As per HTTP rfc,

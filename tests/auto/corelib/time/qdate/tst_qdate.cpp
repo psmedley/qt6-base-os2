@@ -80,6 +80,8 @@ private Q_SLOTS:
     void ordering_chrono_types();
     void operator_insert_extract_data();
     void operator_insert_extract();
+    void extractOutOfRange_data();
+    void extractOutOfRange();
 #if QT_CONFIG(datestring)
     void fromStringDateFormat_data();
     void fromStringDateFormat();
@@ -1259,6 +1261,41 @@ void tst_QDate::operator_insert_extract()
     QCOMPARE(deserialised, date);
 }
 
+void tst_QDate::extractOutOfRange_data()
+{
+    QTest::addColumn<qint64>("julianDay");
+    QTest::addColumn<bool>("valid");
+
+    QTest::newRow("minJd") << minJd << true;
+    QTest::newRow("maxJd") << maxJd << true;
+    QTest::newRow("below-minJd") << minJd - 1 << false;
+    QTest::newRow("above-maxJd") << maxJd + 1 << false;
+    QTest::newRow("int64-min") << std::numeric_limits<qint64>::min() << false;
+    QTest::newRow("int64-max") << std::numeric_limits<qint64>::max() << false;
+}
+
+void tst_QDate::extractOutOfRange()
+{
+    QFETCH(const qint64, julianDay);
+    QFETCH(const bool, valid);
+
+    QByteArray byteArray;
+    QDataStream dataStream(&byteArray, QIODevice::ReadWrite);
+    dataStream << julianDay;
+    dataStream.device()->reset();
+
+    QDate deserialised;
+    dataStream >> deserialised;
+    QCOMPARE(dataStream.status(), QDataStream::Ok);
+    QCOMPARE(deserialised.isValid(), valid);
+    if (valid) {
+        QCOMPARE(deserialised.toJulianDay(), julianDay);
+    } else {
+        QVERIFY(deserialised.isNull());
+        QCOMPARE(deserialised.toJulianDay(), QDate().toJulianDay());
+    }
+}
+
 #if QT_CONFIG(datestring)
 void tst_QDate::fromStringDateFormat_data()
 {
@@ -1472,6 +1509,13 @@ void tst_QDate::fromStringFormat_data()
             << u"On day 22 of the Gregorian month named April in the Common Era year 2026"_s
             << u"'On day' dd 'of the' 'Gregorian month named' MMMM 'in the' 'Common Era year' yyyy"_s
             << 1900 << QDate(2026, 4, 22);
+    // Empty format is matched by empty string, simply regurgitating defaults:
+    QTest::newRow("empty-matches-empty")
+        << u""_s << u""_s << 2000 << QDate(2000, 1, 1);
+    // An unmatched quote in the format makes it malformed, so parsing fails:
+    QTest::newRow("lone-quote") << u"20-'05-2006"_s << u"dd-'MM-yyyy"_s << 1900 << QDate();
+    QTest::newRow("empty-lone-quote") // Regression test against invalid format "matching" empty:
+        << u""_s << u"dd yyyy' MM"_s << 1900 << QDate();
 
     // Test unicode handling.
     QTest::newRow("Unicode in format string")

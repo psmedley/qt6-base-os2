@@ -4,6 +4,7 @@
 // Qt-Security score:significant reason:default
 
 #include "qandroidplatformintegration.h"
+#include "androidjniinput.h"
 
 #if QT_CONFIG(accessibility)
 #include "androidjniaccessibility.h"
@@ -344,6 +345,7 @@ bool QAndroidPlatformIntegration::hasCapability(Capability cap) const
         case ThreadedOpenGL:
             return !needsBasicRenderloopWorkaround() && isValidAndroidContextForRendering();
         case TopStackedNativeChildWindows: return false;
+        case ChildWindows: return true;
         case MaximizeUsingFullscreenGeometry: return true;
         // FIXME QTBUG-118849 - we do not implement grabWindow() anymore, calling it will return
         // a null QPixmap also for raster windows - for OpenGL windows this was always true
@@ -363,15 +365,20 @@ QPlatformBackingStore *QAndroidPlatformIntegration::createPlatformBackingStore(Q
 }
 
 #if QT_CONFIG(egl)
+static void fillUnsetColorBufferSizes(QSurfaceFormat &format)
+{
+    if (format.redBufferSize()   < 0) format.setRedBufferSize(8);
+    if (format.greenBufferSize() < 0) format.setGreenBufferSize(8);
+    if (format.blueBufferSize()  < 0) format.setBlueBufferSize(8);
+    if (format.alphaBufferSize() < 0) format.setAlphaBufferSize(8);
+}
+
 QPlatformOpenGLContext *QAndroidPlatformIntegration::createPlatformOpenGLContext(QOpenGLContext *context) const
 {
     if (!isValidAndroidContextForRendering())
         return nullptr;
     QSurfaceFormat format(context->format());
-    format.setAlphaBufferSize(8);
-    format.setRedBufferSize(8);
-    format.setGreenBufferSize(8);
-    format.setBlueBufferSize(8);
+    fillUnsetColorBufferSizes(format);
     auto ctx = new QAndroidPlatformOpenGLContext(format, context->shareHandle(), m_eglDisplay);
     return ctx;
 }
@@ -387,10 +394,7 @@ QPlatformOffscreenSurface *QAndroidPlatformIntegration::createPlatformOffscreenS
         return nullptr;
 
     QSurfaceFormat format(surface->requestedFormat());
-    format.setAlphaBufferSize(8);
-    format.setRedBufferSize(8);
-    format.setGreenBufferSize(8);
-    format.setBlueBufferSize(8);
+    fillUnsetColorBufferSizes(format);
 
     return new QEGLPbuffer(m_eglDisplay, format, surface);
 }
@@ -534,8 +538,14 @@ void QAndroidPlatformIntegration::setScreenOrientation(Qt::ScreenOrientation cur
 
 void QAndroidPlatformIntegration::flushPendingUpdates()
 {
-    if (m_primaryScreen)
-        m_primaryScreen->setAvailableGeometry(m_primaryScreen->availableGeometry());
+    if (!m_primaryScreen)
+        return;
+
+    // Apply the latest layout size, it may have changed since the screen
+    // snapshotted it at construction, e.g. an app enabling edge-to-edge.
+    const QRect availableDefault = QAndroidPlatformScreen::defaultAvailableGeometry();
+    m_primaryScreen->setAvailableGeometry(availableDefault.isNull() ?
+        m_primaryScreen->availableGeometry() : availableDefault);
 }
 
 #if QT_CONFIG(accessibility)

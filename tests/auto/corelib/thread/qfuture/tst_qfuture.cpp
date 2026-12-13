@@ -259,6 +259,10 @@ private slots:
     void cancelChainWithContext_data();
     void cancelChainWithContext();
     void cancelChainOnAnOverwrittenFuture();
+    void cancelChainOnContinuationOfFinishedFuture();
+    void unwrapFinishedFuture();
+
+    void continuationMayDestroyItsOwnPromise();
 
 private:
     using size_type = std::vector<int>::size_type;
@@ -5963,6 +5967,70 @@ void tst_QFuture::cancelChainOnAnOverwrittenFuture()
 
     QCOMPARE_EQ(thenCnt, 4);
     QCOMPARE_EQ(onCancelCnt, 0);
+}
+
+// Regression test for a use-after-free in QFutureInterfaceBase::runContinuation():
+// if the continuation destroys the QPromise it is running on, `this` is a dangling
+// pointer once fn(*this) returns. Only detectable under a sanitizer or a debug
+// allocator that poisons freed memory; the test passes by virtue of not crashing.
+void tst_QFuture::continuationMayDestroyItsOwnPromise()
+{
+    auto *promise = new QPromise<int>();
+    QObject context;
+    bool continuationRan = false;
+
+    promise->future().then(&context, [&](int) {
+        delete promise;
+        promise = nullptr;
+        continuationRan = true;
+    });
+
+    QTimer::singleShot(0, &context, [&promise] {
+        promise->start();
+        promise->addResult(1);
+        promise->finish();
+    });
+
+    QTRY_VERIFY(continuationRan);
+}
+
+void tst_QFuture::cancelChainOnContinuationOfFinishedFuture()
+{
+    {
+        auto parent = QtFuture::makeReadyValueFuture(42);
+        int thenCnt = 0;
+        auto f = parent.then([&](int) { ++thenCnt; });
+        QVERIFY(f.isFinished());
+
+        f.cancelChain();
+        QCOMPARE_EQ(thenCnt, 1);
+        QVERIFY(!parent.isCanceled());
+    }
+    {
+        int thenCnt = 0;
+        auto f = QtFuture::makeReadyValueFuture(42).then([&](int) { ++thenCnt; });
+        QVERIFY(f.isFinished());
+
+        f.cancelChain();
+        QCOMPARE_EQ(thenCnt, 1);
+    }
+    {
+        QObject context;
+        int thenCnt = 0;
+        auto f = QtFuture::makeReadyValueFuture(42).then(&context, [&](int) { ++thenCnt; });
+        QTRY_VERIFY(f.isFinished());
+
+        f.cancelChain();
+        QCOMPARE_EQ(thenCnt, 1);
+    }
+}
+
+void tst_QFuture::unwrapFinishedFuture()
+{
+    auto outer = QtFuture::makeReadyValueFuture(QtFuture::makeReadyValueFuture(42));
+    auto f = outer.unwrap();
+    QVERIFY(f.isFinished());
+    QCOMPARE_EQ(f.result(), 42);
 }
 
 QTEST_MAIN(tst_QFuture)

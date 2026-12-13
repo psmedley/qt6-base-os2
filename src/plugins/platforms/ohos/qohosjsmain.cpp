@@ -39,9 +39,9 @@
 #include <map>
 #include <qohosapppermissions_p.h>
 #include <qohosdeviceinfo_p.h>
-#include <qohosenums.h>
 #include <qohospermissionshelperimpl.h>
 #include <qohosplugincore.h>
+#include <qohosqpaenums.h>
 #include <signal.h>
 #include <string>
 #include <sys/resource.h>
@@ -50,14 +50,12 @@
 #include <optional>
 #include <unordered_map>
 
-#include "private/qohosplatformtheme_p.h"
 #include "qarkui/qxcomponentregistry.h"
 #include "qohoseventdispatcher.h"
 #include "qohosinputcontext.h"
 #include "qohosjsutils.h"
 #include "qohosnouichildprocess.h"
 #include "qohosplatformintegration.h"
-#include "qohosplatformwindow.h"
 #include "qohosqabilityinstancesmanager.h"
 #include "qohosutils.h"
 #include "qohoswatchdog.h"
@@ -96,12 +94,14 @@ namespace {
 
 constexpr const char *enableHotStartEnvVariableName = "IO__QT__OHOS__ENABLE_HOT_START";
 
+constexpr const char *forceLoadJsModulesEnvVariableName = "IO__QT__OHOS__FORCE_LOAD_JS_MODULES";
+
 constexpr const char *qtMainThreadStackSizeEnvVariableName = "IO__QT__OHOS__QT_MAIN_THREAD_STACK_SIZE";
 
 constexpr std::size_t defaultQtThreadStackSize = 8 * 1024 * 1024;
 
 constexpr auto minSupportedOhosSdkApiVersion = 23;
-constexpr auto defaultColorMode = enums::ohos::app::ability::ConfigurationConstant::ColorMode::COLOR_MODE_NOT_SET;
+constexpr auto defaultColorMode = QtOhosQpa::enums::ohos::app::ability::ConfigurationConstant::ColorMode::COLOR_MODE_NOT_SET;
 
 std::atomic<bool> experimentalEnableGlBackinStore{false};
 std::atomic<bool> debugUseBasicStyleAndTheme{false};
@@ -327,30 +327,6 @@ std::function<int(std::vector<std::string>)> openLibraryWithMainFunctionOrFail(c
     };
 }
 
-class QUiAbilityEngine : public QAbilityEngine
-{
-public:
-    QUiAbilityEngine();
-    ~QUiAbilityEngine();
-
-    QAbilityInfo readAbilityInfo(const QNapi::Object &ability) const override;
-};
-
-QUiAbilityEngine::QUiAbilityEngine() = default;
-
-QUiAbilityEngine::~QUiAbilityEngine() = default;
-
-QAbilityInfo QUiAbilityEngine::readAbilityInfo(const QNapi::Object &ability) const
-{
-    auto abilityInfo = ability.eval<QNapi::Object>("context.abilityInfo");
-
-    return {
-        .name = abilityInfo.get<QNapi::String>("name"),
-        .bundleName = abilityInfo.get<QNapi::String>("bundleName"),
-        .moduleName = abilityInfo.get<QNapi::String>("moduleName"),
-    };
-}
-
 void redirectStandardDescriptorsToFile(const std::string &redirectedStdoutPath)
 {
     int openResult = qt_safe_open(redirectedStdoutPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -512,7 +488,7 @@ void requestAppPermissionsInBackground(JsState &jsState, const std::vector<std::
 
         QOhosAppPermissions::requestAppPermissionFromUser(
             jsState, permissionName,
-            [permissionName](JsState &, bool permissionGranted) {
+            [permissionName](QOhosJsState &, bool permissionGranted) {
                 if (permissionGranted) {
                     qOhosPrintfInfo(
                         "Qt: automatically requested application permission granted: '%s'",
@@ -651,7 +627,7 @@ std::optional<std::size_t> tryGetMaxStackSizeHardLimit()
         qOhosPrintfWarning(
             "%s: error reading stack size hard limit (assuming no limit): %s",
             Q_FUNC_INFO, std::strerror(getrlimitErrno));
-        return {};
+        return std::nullopt;
     }
 
     return limit.rlim_max != RLIM_INFINITY
@@ -761,17 +737,6 @@ QOhosConsumer<std::vector<std::string>> makeQtThreadWithMainFuncLauncher(
     };
 }
 
-std::shared_ptr<QAbilityInstancesManager> &getQAbilityInstancesManagerPtr()
-{
-    static std::shared_ptr<QAbilityInstancesManager> instancePtr;
-    return instancePtr;
-}
-
-QAbilityInstancesManager &getQAbilityInstancesManager()
-{
-    return *getQAbilityInstancesManagerPtr();
-}
-
 void handleDefaultQAbilityInstanceStartup(JsState &jsState, std::shared_ptr<QAbilityPeer> qAbilityPeer)
 {
     QNapi::Object launchWant = qAbilityPeer->launchWant();
@@ -813,20 +778,21 @@ void handleDefaultQAbilityInstanceStartup(JsState &jsState, std::shared_ptr<QAbi
                     s_appExitCode = exitCode;
 
                 qOhosPrintfInfo("Qt: asynchronously terminating remaining QAbility instances, if any");
-                QtOhos::invokeInJsThread(
-                    [](QtOhos::JsState &jsState) {
+                QOhosJsThreadGateway::invoke(
+                    [](QOhosJsState &jsState) {
+                        auto &pluginJsState = JsState::castFrom(jsState);
                         if (s_hotStartEnabled)
-                            getQAbilityInstancesManager().registerPendingAutoStartedInstance();
+                            QAbilityInstancesManager::instance(jsState).registerPendingAutoStartedInstance(&handleDefaultQAbilityInstanceStartup);
 
                         qOhosPrintfInfo(
                             "Qt: force-resolving pending QWindow destroy Promises before termination if needed");
-                        jsState.visitEachQAbilityPeer(
+                        pluginJsState.visitEachQAbilityPeer(
                             [&](std::shared_ptr<QtOhos::QAbilityPeer> peer) {
                                 peer->forceResolveQWindowDestroyPromiseIfPresent(
                                     Napi::Env(jsState.env()));
                             });
 
-                        terminateAllAbilityInstances(jsState, "Qt main() exit");
+                        terminateAllAbilityInstances(pluginJsState, "Qt main() exit");
                     });
 
                 (*qtAppThreadIdleSetFunc)(true);
@@ -872,28 +838,12 @@ std::map<std::string, QNapi::Reference<QNapi::Function>> makeJsModulesFactoriesM
 class AppFunctionsImpl : public AppFunctions
 {
 public:
-    void startQAbilityInstance(
-        QNapi::Object baseQAbility, QObjectThreadSafeRef qwindow,
-        QNapi::Object optStartOptions,
-        std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc) override;
-
     void startAppProcess(
         QNapi::Object baseQAbility, const std::string &processId, QNapi::Object requestWant,
         QNapi::Object optStartOptions, std::function<void(JsState &)> continueFunc) override;
 
     void startNoUiChildProcess(JsState &jsState, const std::string &libraryName, const std::vector<std::string> &args) override;
-
-    void tagWidgetOrWindowAsFloatWindow(QObject *widgetOrWindow, bool floatWindowEnabled) override;
 };
-
-void AppFunctionsImpl::startQAbilityInstance(
-    QNapi::Object baseQAbility, QObjectThreadSafeRef qwindow,
-    QNapi::Object optStartOptions,
-    std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc)
-{
-    getQAbilityInstancesManager().startNewInstance(
-        baseQAbility, qwindow, optStartOptions, std::move(startupNotifyFunc));
-}
 
 void AppFunctionsImpl::startAppProcess(
     QNapi::Object baseQAbility, const std::string &processId, QNapi::Object requestWant,
@@ -911,7 +861,7 @@ void AppFunctionsImpl::startAppProcess(
 
     auto env = baseQAbility.Env();
 
-    auto qAbilityInfo = getQAbilityInstancesManager().abilityEngine()->readAbilityInfo(baseQAbility);
+    auto qAbilityInfo = QAbilityInstancesManager::readAbilityInfo(baseQAbility);
 
     auto startWantParams = QNapi::Object::New(env);
     auto requestWantParams = QNapi::getOptionalPropOrEmpty<QNapi::Object>(requestWant, "parameters");
@@ -998,11 +948,6 @@ void AppFunctionsImpl::startNoUiChildProcess(
         });
 }
 
-void AppFunctionsImpl::tagWidgetOrWindowAsFloatWindow(QObject *widgetOrWindow, bool floatWindowEnabled)
-{
-    QOhosPlatformWindow::tagWindowOrWidgetAsFloatWindow(widgetOrWindow, floatWindowEnabled);
-}
-
 void handleAbilityOnForeground(const CallbackInfo &cbInfo)
 {
     const auto qAbility = cbInfo.getFirstArg<QNapi::Object>(Q_FUNC_INFO);
@@ -1062,12 +1007,12 @@ QNapi::Value handleAbilityOnContinue(const CallbackInfo &cbInfo)
 
     return adaptAsyncCallResultToJsPromise<QOhosAbilityOnContinueResult>(
         cbInfo.jsState(),
-        [](JsState &jsState, auto result) {
+        [](QOhosJsState &jsState, auto result) {
             return jsState.mapOhosEnumToJs(result);
         },
-        [&](JsState &jsState, auto resultConsumer) {
-            getQAbilityInstancesManager().getAbilityPeerBackend(uiAbilityPeer)->handleOnContinueRequestFromSystem(
-                jsState, wantParamsObj, std::move(resultConsumer));
+        [&](QOhosJsState &jsState, auto resultConsumer) {
+            QAbilityInstancesManager::instance(jsState).getAbilityPeerBackend(uiAbilityPeer)->handleOnContinueRequestFromSystem(
+                JsState::castFrom(jsState), wantParamsObj, std::move(resultConsumer));
         });
 }
 
@@ -1090,7 +1035,7 @@ void tryDetectBrokenWant(JsState &jsState, QNapi::Object want)
     auto optDefaultQAbility = jsState.defaultQAbility();
 
     if (optDefaultQAbility) {
-        bool fromThisApp = getQAbilityInstancesManager().isWantFromThisApp(optDefaultQAbility.value(), want);
+        bool fromThisApp = QAbilityInstancesManager::instance(jsState).isWantFromThisApp(optDefaultQAbility.value(), want);
         auto optCallerPid = getWantParamOrEmptyIfNotPresent<QNapi::Number>(want, callerPidWantArgName);
         if (fromThisApp && !optCallerPid.IsEmpty() && ::kill(optCallerPid.Int64Value(), 0) != 0) {
             qOhosPrintfError(
@@ -1212,18 +1157,20 @@ QNapi::Value handleAbilityStageOnAcceptWant(const CallbackInfo &cbInfo)
         return QNapi::String::New(cbInfo.Env(), instanceId);
     }
 
+    auto &qAbilityInstancesManager = QAbilityInstancesManager::instance(cbInfo.jsState());
+
     std::shared_ptr<QAbilityPeer> defaultQAbilityPeer = cbInfo.jsState().defaultQAbilityPeer();
 
     auto defaultQAbility = defaultQAbilityPeer->qAbility();
     auto receivedQAbilityInstanceId =
         !defaultQAbility.IsEmpty()
-            ? getQAbilityInstancesManager().tryGetQAbilityInstanceIdFromWant(defaultQAbility, want)
+            ? qAbilityInstancesManager.tryGetQAbilityInstanceIdFromWant(defaultQAbility, want)
             : std::nullopt;
 
     auto qAbilityInstanceId =
         receivedQAbilityInstanceId.has_value()
             ? receivedQAbilityInstanceId.value()
-            : getQAbilityInstancesManager().pendingAutoStartedInstanceId().value_or(
+            : qAbilityInstancesManager.pendingAutoStartedInstanceId().value_or(
                 defaultQAbilityPeer->instanceId());
 
     qOhosPrintfInfo("AbilityStage::onAcceptWant: returning instanceId='%s'", qAbilityInstanceId.c_str());
@@ -1231,34 +1178,34 @@ QNapi::Value handleAbilityStageOnAcceptWant(const CallbackInfo &cbInfo)
     return QNapi::String::New(cbInfo.Env(), qAbilityInstanceId);
 }
 
-void asyncRunTaskInTemporaryThread(std::function<void()> task, std::function<void(JsState &)> continueFunc)
+void asyncRunTaskInTemporaryThread(std::function<void()> task, std::function<void(QOhosJsState &)> continueFunc)
 {
     auto taskRunnerThread = std::thread(
-        [task = std::move(task), continueFunc = std::move(continueFunc)]() {
+        [task = std::move(task), continueFunc = std::move(continueFunc)]() mutable {
             task();
-            QtOhos::invokeInJsThread(std::move(continueFunc));
+            QOhosJsThreadGateway::invoke(std::move(continueFunc));
         });
     taskRunnerThread.detach();
 }
 
 void asyncRunTaskInTemporaryThreadWithTimeout(
-    JsState &jsState, std::function<void()> task, std::chrono::milliseconds waitTimeout,
-    QOhosConsumer<JsState &, bool> successConsumer)
+    QOhosJsState &jsState, std::function<void()> task, std::chrono::milliseconds waitTimeout,
+    QOhosConsumer<QOhosJsState &, bool> successConsumer)
 {
     auto successNotifyFunc = moveToSharedPtr(
-        makeCallOnceConsumerWrapper<JsState &, bool>(
+        makeCallOnceConsumerWrapper<QOhosJsState &, bool>(
             std::move(successConsumer)));
 
     setJsTimeout(
         jsState,
-        [successNotifyFunc](const CallbackInfo &cbInfo) {
+        [successNotifyFunc](const QOhosCallbackInfo &cbInfo) {
             (*successNotifyFunc)(cbInfo.jsState(), false);
         },
         waitTimeout);
 
     asyncRunTaskInTemporaryThread(
         std::move(task),
-        [successNotifyFunc](JsState &jsState) {
+        [successNotifyFunc](QOhosJsState &jsState) {
             (*successNotifyFunc)(jsState, true);
         });
 }
@@ -1304,7 +1251,7 @@ void handleAbilityOnNewWant(const CallbackInfo &cbInfo)
     tryDetectBrokenWant(cbInfo.jsState(), want);
 
     if (!QAbilityInstancesManager::isQtInternalWantFromThisProcess(want))
-        dispatchNewWant(want, launchParam);
+        dispatchNewWant(qAbility, want, launchParam);
     else
         qOhosPrintfDebug("%s: received qt-internal Want from current process, nothing to do", Q_FUNC_INFO);
 }
@@ -1313,7 +1260,7 @@ void loadWindowStageContentPage(JsState &jsState, QNapi::Object &qAbility, const
 {
     auto *jsEnv = jsState.env();
 
-    auto qAbilityInstanceId = getQAbilityInstancesManager().getQAbilityInstanceIdOrPendingAutoStartedId(qAbility);
+    auto qAbilityInstanceId = QAbilityInstancesManager::instance(jsState).getQAbilityInstanceIdOrPendingAutoStartedId(qAbility);
     auto xComponentId = QXComponentId::createForNativeNodeMainWindow(qAbilityInstanceId);
 
     auto qAbilityRef = moveToSharedPtr(QNapi::Reference<>::makePersistentFrom(qAbility));
@@ -1332,7 +1279,7 @@ void loadWindowStageContentPage(JsState &jsState, QNapi::Object &qAbility, const
                     {
                         "onAttach",
                         [qAbilityRef, windowStageRef](const QtOhos::CallbackInfo &cbInfo) {
-                            getQAbilityInstancesManager().handleStartedUiInstance(
+                            QAbilityInstancesManager::instance(cbInfo.jsState()).handleStartedUiInstance(
                                 cbInfo.jsState(), qAbilityRef->Value(), windowStageRef->Value());
                         }},
                     {
@@ -1449,10 +1396,10 @@ QNapi::Value handleAbilityOnPrepareToTerminateAsync(const CallbackInfo &cbInfo)
         jsState.tryGetQAbilityPeerByInstance(qAbility));
 
     if (optQUiAbilityPeer) {
-        return getQAbilityInstancesManager().getAbilityPeerBackend(optQUiAbilityPeer)->handleCloseRequestFromSystem(
+        return QAbilityInstancesManager::instance(jsState).getAbilityPeerBackend(optQUiAbilityPeer)->handleCloseRequestFromSystem(
             jsState, "UIAbility::onPrepareToTerminateAsync",
             QUiAbilityPeerBackend::CloseAbilityRequestSource::OnPrepareToTerminate,
-            [](JsState &jsState, QUiAbilityPeerBackend::CloseAbilityRequestResolution ohosRequestResolution) {
+            [](QOhosJsState &jsState, QUiAbilityPeerBackend::CloseAbilityRequestResolution ohosRequestResolution) {
                 return QNapi::Boolean::New(
                     jsState.env(),
                     ohosRequestResolution == QUiAbilityPeerBackend::CloseAbilityRequestResolution::DontClose);
@@ -1463,6 +1410,17 @@ QNapi::Value handleAbilityOnPrepareToTerminateAsync(const CallbackInfo &cbInfo)
     }
 }
 
+void forceLoadAllJsModulesIfRequested(JsState &jsState)
+{
+    if (qEnvironmentVariableIntValue(forceLoadJsModulesEnvVariableName) == 0)
+        return;
+
+    qOhosPrintfDebug("%s: forcibly loading all JS modules", Q_FUNC_INFO);
+
+    for (const auto &moduleName : predefinedJsModuleNames())
+        jsState.tryGetModule(moduleName);
+}
+
 void handleAbilityOnCreate(const CallbackInfo &cbInfo)
 {
     auto __dbg = make_QCScopedDebugJS(Q_FUNC_INFO);
@@ -1471,6 +1429,8 @@ void handleAbilityOnCreate(const CallbackInfo &cbInfo)
     QNapi::Object want;
     QNapi::Object launchParam;
     cbInfo.getLeadingArgs(Q_FUNC_INFO, ability, want, launchParam);
+
+    forceLoadAllJsModulesIfRequested(cbInfo.jsState());
 
     QAbilityInstancesManager::setLaunchParamOnAbilityObject(cbInfo.jsState(), ability, launchParam);
 }
@@ -1484,14 +1444,14 @@ QNapi::Value handleAbilityOnDestroy(const CallbackInfo &cbInfo)
     auto qAbilityPeer = cbInfo.jsState().tryGetQAbilityPeerByInstance(qAbility);
     if (!qAbilityPeer) {
         qOhosPrintfDebug("%s: no matching QAbilityPeer, returning resolved Promise", Q_FUNC_INFO);
-        return makeResolvedPromise(cbInfo.Env().Undefined());
+        return makeResolvedPromise(cbInfo.Env());
     }
 
     auto optQWindowDestroyPromise = qAbilityPeer->qWindowDestroyPromise();
 
     auto initialPromise = optQWindowDestroyPromise.has_value()
         ? optQWindowDestroyPromise.value()
-        : makeResolvedPromise(cbInfo.Env().Undefined());
+        : makeResolvedPromise(cbInfo.Env());
 
     auto resultPromiseDeferred = std::make_shared<QNapi::Promise::Deferred>(cbInfo.Env());
 
@@ -1514,7 +1474,7 @@ QNapi::Value handleAbilityOnDestroy(const CallbackInfo &cbInfo)
                         s_qtAppThreadIdleStateWaitFunc();
                     },
                     resultPromiseAutoresolveTimeout,
-                    [instanceId = qAbilityPeer->instanceId(), resultPromiseDeferred](JsState &jsState, bool threadExited) {
+                    [instanceId = qAbilityPeer->instanceId(), resultPromiseDeferred](QOhosJsState &jsState, bool threadExited) {
                         qOhosPrintfInfo(
                             "Qt: end waiting for Qt app's main() function, returned: %s",
                             mapBoolToTrueFalseStr(threadExited));
@@ -1612,17 +1572,6 @@ std::string buildFcLangEnvVariableValue(JsState &jsState)
     return language + "_" + region + ".UTF-8";
 }
 
-std::shared_ptr<QAbilityEngine> makeAbilityEngineForQtRunMode(QtRunMode qtRunMode)
-{
-    switch (qtRunMode) {
-    case QtRunMode::Normal:
-    case QtRunMode::NoUiChildProcess:
-        return std::make_shared<QUiAbilityEngine>();
-    }
-
-    qOhosReportFatalErrorAndAbort("%s: Invalid qtRunMode: %d", Q_FUNC_INFO, static_cast<int>(qtRunMode));
-}
-
 void setupQtApplicationImpl(JsState &jsState, QNapi::Object appStartupObj, QtRunMode qtRunMode)
 {
     auto appContext = appStartupObj.get<QNapi::Object>("appContext");
@@ -1639,10 +1588,7 @@ void setupQtApplicationImpl(JsState &jsState, QNapi::Object appStartupObj, QtRun
 
     qOhosPrintfDebug("%s: setting up Qt in %s mode", Q_FUNC_INFO, mapQtRunModeToString(qtRunMode));
 
-    getQAbilityInstancesManagerPtr() =
-        makeQAbilityInstancesManager(
-            makeAbilityEngineForQtRunMode(qtRunMode),
-            &handleDefaultQAbilityInstanceStartup);
+    QAbilityInstancesManager::instance(jsState).registerPendingAutoStartedInstance(&handleDefaultQAbilityInstanceStartup);
 
     currentQtRunMode = qtRunMode;
     QtOhos::initJsThreadState(
@@ -1683,8 +1629,6 @@ void setupQtApplicationImpl(JsState &jsState, QNapi::Object appStartupObj, QtRun
     s_appSharedLibsDirPath = appContextDirs.bundleCodeDir + targetLibraryDirectory();
     qOhosPrintfDebug("setupQtApplication() - Shared libraries directory: %s", s_appSharedLibsDirPath.c_str());
 
-    QByteArrayList qmls = { QByteArray::fromStdString(appContextDirs.resourceDir + "/qml") };
-
     auto jsAppArgs = QNapi::getPropOrUndefined(appStartupObj, "appArgs");
     if (jsAppArgs.IsArray()) {
         s_appArgs = std::make_unique<std::vector<std::string>>(
@@ -1697,13 +1641,7 @@ void setupQtApplicationImpl(JsState &jsState, QNapi::Object appStartupObj, QtRun
         std::string value;
     } env_variables[] = {
         {"QT_QPA_PLATFORM_PLUGIN_PATH", s_appSharedLibsDirPath },
-        {"QT_QPA_PLATFORMTHEME", ohosThemeName},
-        {"QT_QPA_PLATFORM", "ohos"},
-        {"QML_DISABLE_DISK_CACHE", "1"},
-        {"QT_PLUGIN_PATH", s_appSharedLibsDirPath },
-        {"QML2_IMPORT_PATH", qmls.join(":").toStdString() },
-        // FIXME: temporary measure for preventing QtQuick2-based apps from crashing
-        {"QV4_FORCE_INTERPRETER", "1"},
+        {"QML2_IMPORT_PATH", appContextDirs.resourceDir + "/qml" },
         {"QT_PRINTER_MODULE", "ohosprintersupport"},
         {"TMPDIR", QOhosAppContext::getProperty(QOhosAppContext::Type::tempDir).toStdString()},
         {"HOME", QOhosAppContext::getProperty(QOhosAppContext::Type::filesDir).toStdString()},
@@ -1817,7 +1755,7 @@ void updateApplicationState(int state)
     if (QOhosPlatformIntegration::instance() == nullptr)
         return;
 
-    if (state <= Qt::ApplicationInactive) {
+    if (state != Qt::ApplicationActive) {
         // NOTE: sometimes we will receive two consecutive suspended notifications,
         // In the second suspended notification, QWindowSystemInterface::flushWindowSystemEvents()
         // will deadlock since the dispatcher has been stopped in the first suspended notification.

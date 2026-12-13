@@ -525,6 +525,7 @@ struct QGles2CommandBuffer : public QRhiCommandBuffer
             } compressedSubImage;
             struct {
                 GLuint renderbuffer;
+                GLuint stencilRenderbuffer;
                 int w;
                 int h;
                 GLenum target;
@@ -532,6 +533,7 @@ struct QGles2CommandBuffer : public QRhiCommandBuffer
                 int dstLevel;
                 int dstLayer;
                 bool isDepthStencil;
+                bool hasStencil;
             } blitFromRenderbuffer;
             struct {
                 GLenum srcTarget;
@@ -545,6 +547,7 @@ struct QGles2CommandBuffer : public QRhiCommandBuffer
                 int dstLevel;
                 int dstLayer;
                 bool isDepthStencil;
+                bool hasStencil;
             } blitFromTexture;
             struct {
                 GLenum target;
@@ -909,6 +912,8 @@ public:
     bool ensureContext(QSurface *surface = nullptr) const;
     QSurface *evaluateFallbackSurface() const;
     void executeDeferredReleases();
+    GLuint genBuffer();
+    void releaseBufferNameCache();
     void trackedBufferBarrier(QGles2CommandBuffer *cbD, QGles2Buffer *bufD, QGles2Buffer::Access access);
     void trackedImageBarrier(QGles2CommandBuffer *cbD, QGles2Texture *texD, QGles2Texture::Access access);
     void enqueueSubresUpload(QGles2Texture *texD, QGles2CommandBuffer *cbD,
@@ -1143,6 +1148,8 @@ public:
     QRhiDriverInfo driverInfoStruct;
     mutable bool contextLost = false;
     uint frameNo = 0;
+    std::array<GLuint, 8> bufferNameCache;
+    int bufferNameCacheCount = 0;
 
     struct DeferredReleaseEntry {
         enum Type {
@@ -1189,7 +1196,7 @@ public:
         quint32 format;
         QByteArray data;
     };
-    QHash<QByteArray, PipelineCacheData> m_pipelineCache;
+    QRhiBinaryCache<QByteArray, PipelineCacheData> m_pipelineCache { "Program binary cache" };
 
     struct Scratch {
         union data32_t {
@@ -1212,6 +1219,11 @@ public:
 };
 
 Q_DECLARE_TYPEINFO(QRhiGles2::DeferredReleaseEntry, Q_RELOCATABLE_TYPE);
+
+inline quint32 qrhiBinaryCacheEntryByteSize(const QRhiGles2::PipelineCacheData &d)
+{
+    return quint32(d.data.size());
+}
 
 QT_END_NAMESPACE
 

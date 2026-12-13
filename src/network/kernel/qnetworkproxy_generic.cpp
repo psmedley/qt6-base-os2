@@ -29,9 +29,13 @@ static bool ignoreProxyFor(const QNetworkProxyQuery &query)
     const QList<QByteArray> noProxyTokens = noProxy.split(',');
 
     for (const QByteArray &rawToken : noProxyTokens) {
-        auto token = QLatin1StringView(rawToken).trimmed();
+        QString token = QString::fromUtf8(rawToken).trimmed();
 
-        // Since we use suffix matching, "*" is our 'default' behaviour
+        // A lone "*" bypasses every host, which suffix matching cannot express.
+        if (token == "*"_L1)
+            return true;
+
+        // A leading "*" is redundant once the rest is matched as a suffix.
         if (token.startsWith(u'*'))
             token = token.mid(1);
 
@@ -41,6 +45,10 @@ static bool ignoreProxyFor(const QNetworkProxyQuery &query)
 
         if (token.startsWith(u'.')) // leading dot is implied
             token = token.mid(1);
+
+        // QUrl hands back a canonical host, so put the entry in that form.
+        if (const QByteArray ace = QUrl::toAce(token); !ace.isEmpty())
+            token = QUrl::fromAce(ace);
 
         if (host.endsWith(token)) {
 

@@ -3,7 +3,6 @@
 
 #include "qohosqabilityinstancesmanager.h"
 #include <QtCore/private/qnapi_p.h>
-#include <qohosjsenv_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 #include <QtCore/qcryptographichash.h>
 #include <QtGui/qwindow.h>
@@ -58,11 +57,10 @@ QNapi::Symbol getAbilityLaunchParamPropSymbol(JsState &jsState)
 }
 
 void sendWantToSelfQAbility(
-    std::shared_ptr<QAbilityEngine> abilityEngine,
     QNapi::Object baseQAbility, QNapi::Object optStartOptions, const std::string &instanceId,
     std::function<void(JsState &)> continueFunc)
 {
-    auto qAbilityInfo = abilityEngine->readAbilityInfo(baseQAbility);
+    auto qAbilityInfo = QAbilityInstancesManager::readAbilityInfo(baseQAbility);
 
     std::vector<QNapi::ValueWrapper> startAbilityArgs = {
         QNapi::makeObject(
@@ -111,8 +109,7 @@ class QAbilityPeerImpl : public virtual QAbilityPeer
 {
 public:
     QAbilityPeerImpl(
-        JsState &jsState, std::shared_ptr<QAbilityEngine> abilityEngine,
-        std::string instanceId, QObjectThreadSafeRef qwindow,
+        JsState &jsState, std::string instanceId, QObjectThreadSafeRef qwindow,
         QNapi::Object uiAbility);
 
     ~QAbilityPeerImpl() = default;
@@ -133,7 +130,6 @@ private:
         QNapi::Reference<QNapi::Promise> promise;
     };
 
-    std::shared_ptr<QAbilityEngine> m_abilityEngine;
     std::string m_instanceId;
     QObjectThreadSafeRef m_qwindow;
     std::shared_ptr<QWindowDestroyPromiseData> m_optQWindowDestroyPromiseData;
@@ -142,11 +138,9 @@ private:
 };
 
 QAbilityPeerImpl::QAbilityPeerImpl(
-    JsState &, std::shared_ptr<QAbilityEngine> abilityEngine,
-    std::string instanceId, QObjectThreadSafeRef qwindow,
+    JsState &, std::string instanceId, QObjectThreadSafeRef qwindow,
     QNapi::Object uiAbility)
-    : m_abilityEngine(abilityEngine)
-    , m_instanceId(std::move(instanceId))
+    : m_instanceId(std::move(instanceId))
     , m_destroyAllowedFlag(std::make_shared<std::atomic_bool>(false))
     , m_uiAbility(Napi::Persistent(uiAbility))
 {
@@ -171,7 +165,7 @@ QObjectThreadSafeRef QAbilityPeerImpl::qWindowRef()
 std::optional<QNapi::Promise> QAbilityPeerImpl::qWindowDestroyPromise()
 {
     if (!m_optQWindowDestroyPromiseData || m_optQWindowDestroyPromiseData->promise.IsEmpty())
-        return {};
+        return std::nullopt;
 
     auto promiseValue = m_optQWindowDestroyPromiseData->promise.Value();
     m_optQWindowDestroyPromiseData->promise.Reset();
@@ -225,8 +219,8 @@ void QAbilityPeerImpl::setQWindow(Napi::Env env, QObjectThreadSafeRef qwindow)
             qOhosPrintfDebug(
                 "%s: sending request to resolve QWindow destroy notify Promise if needed: %s",
                 Q_FUNC_INFO, qWindowRef.refName().c_str());
-            QtOhos::invokeInJsThread(
-                [qWindowRef, weakPromiseData](JsState &jsState) {
+            QOhosJsThreadGateway::invoke(
+                [qWindowRef, weakPromiseData](QOhosJsState &jsState) {
                     auto promiseData = weakPromiseData.lock();
                     if (promiseData && promiseData->deferred) {
                         qOhosPrintfDebug(
@@ -273,8 +267,7 @@ class QUiAbilityPeerImpl final : public virtual QUiAbilityPeer, public QAbilityP
 {
 public:
     QUiAbilityPeerImpl(
-        JsState &jsState, std::shared_ptr<QAbilityEngine> abilityEngine,
-        std::string instanceId, QObjectThreadSafeRef qwindow,
+        JsState &jsState, std::string instanceId, QObjectThreadSafeRef qwindow,
         QNapi::Object uiAbility, QNapi::Object windowStage);
 
     QNapi::Object uiContext() override;
@@ -282,11 +275,10 @@ public:
     QNapi::Object launchParam() override;
     QNapi::Object windowStage() override;
     QNapi::Object window() override;
-    bool isTerminating() override;
 
     QNapi::Promise handleCloseRequestFromSystem(
-        JsState &jsState, const std::string &logContextStr, CloseAbilityRequestSource requestSource,
-        std::function<QNapi::Value(JsState &, CloseAbilityRequestResolution)> promiseValueFactory) override;
+        QOhosJsState &jsState, const std::string &logContextStr, CloseAbilityRequestSource requestSource,
+        std::function<QNapi::Value(QOhosJsState &, CloseAbilityRequestResolution)> promiseValueFactory) override;
 
     void handleOnContinueRequestFromSystem(
         JsState &jsState, QNapi::Object wantParamsObj,
@@ -304,10 +296,9 @@ private:
 };
 
 QUiAbilityPeerImpl::QUiAbilityPeerImpl(
-    JsState &jsState, std::shared_ptr<QAbilityEngine> abilityEngine,
-    std::string instanceId, QObjectThreadSafeRef qwindow,
+    JsState &jsState, std::string instanceId, QObjectThreadSafeRef qwindow,
     QNapi::Object uiAbility, QNapi::Object windowStage)
-    : QAbilityPeerImpl(jsState, abilityEngine, instanceId, qwindow, uiAbility)
+    : QAbilityPeerImpl(jsState, instanceId, qwindow, uiAbility)
     , m_windowStage(Napi::Persistent(windowStage))
     , m_window(Napi::Persistent(windowStage.eval<QNapi::Object>("getMainWindowSync()")))
 {
@@ -327,7 +318,7 @@ QUiAbilityPeerImpl::QUiAbilityPeerImpl(
             return handleCloseRequestFromSystem(
                 jsState, "Window.windowWillClose",
                 CloseAbilityRequestSource::WindowWillClose,
-                [](JsState &jsState, CloseAbilityRequestResolution ohosRequestResolution) {
+                [](QOhosJsState &jsState, CloseAbilityRequestResolution ohosRequestResolution) {
                     return QNapi::Boolean::New(
                         jsState.env(),
                         ohosRequestResolution == CloseAbilityRequestResolution::DontClose);
@@ -336,8 +327,8 @@ QUiAbilityPeerImpl::QUiAbilityPeerImpl(
         {
             .optEventSourceAliveCheckFunc =
                 [qAbilityWeakRef = moveToSharedPtr(Napi::Weak(uiAbility))](QNapi::Object window) {
-                    bool isWindowClosing = evalInJsThread(
-                        [&](JsState &) {
+                    bool isWindowClosing = QOhosJsThreadGateway::eval(
+                        [&](QOhosJsState &) {
                             return JsWindowsTracker::isWindowClosing(window);
                         },
                         Q_FUNC_INFO);
@@ -382,11 +373,6 @@ QNapi::Object QUiAbilityPeerImpl::window()
     return m_window.Value();
 }
 
-bool QUiAbilityPeerImpl::isTerminating()
-{
-    return qAbility().eval<QNapi::Boolean>("context.isTerminating()");
-}
-
 QOhosCloseEventContext::CloseRootCause mapCloseAbilityRequestSourceToRootCause(
     QUiAbilityPeerBackend::CloseAbilityRequestSource requestSource)
 {
@@ -404,8 +390,8 @@ QOhosCloseEventContext::CloseRootCause mapCloseAbilityRequestSourceToRootCause(
 }
 
 QNapi::Promise QUiAbilityPeerImpl::handleCloseRequestFromSystem(
-    JsState &jsState, const std::string &logContextStr, CloseAbilityRequestSource requestSource,
-    std::function<QNapi::Value(JsState &, CloseAbilityRequestResolution)> promiseValueFactory)
+    QOhosJsState &jsState, const std::string &logContextStr, CloseAbilityRequestSource requestSource,
+    std::function<QNapi::Value(QOhosJsState &, CloseAbilityRequestResolution)> promiseValueFactory)
 {
     auto instanceId = this->instanceId();
 
@@ -429,7 +415,7 @@ QNapi::Promise QUiAbilityPeerImpl::handleCloseRequestFromSystem(
         std::weak_ptr<QUiAbilityPeer> weakQAbilityPeer;
         std::shared_ptr<QNapi::Promise::Deferred> promiseDeferred;
         std::string instanceId;
-        std::function<QNapi::Value(JsState &, CloseAbilityRequestResolution)> promiseValueFactory;
+        std::function<QNapi::Value(QOhosJsState &, CloseAbilityRequestResolution)> promiseValueFactory;
     };
 
     auto promiseResolveFuncContext = moveToSharedPtr(
@@ -442,8 +428,8 @@ QNapi::Promise QUiAbilityPeerImpl::handleCloseRequestFromSystem(
         });
 
     auto promiseResolveFunc = moveToSharedPtr(
-        makeCallOnceConsumerWrapper<JsState &, CloseAbilityRequestResolution>(
-            [context = promiseResolveFuncContext](JsState &jsState, CloseAbilityRequestResolution ohosRequestResolution) {
+        makeCallOnceConsumerWrapper<QOhosJsState &, CloseAbilityRequestResolution>(
+            [context = promiseResolveFuncContext](QOhosJsState &jsState, CloseAbilityRequestResolution ohosRequestResolution) {
                 auto qAbilityPeer = context->weakQAbilityPeer.lock();
                 if (qAbilityPeer && ohosRequestResolution == CloseAbilityRequestResolution::Close) {
                     JsWindowsTracker::tagWindowAsClosing(
@@ -459,7 +445,7 @@ QNapi::Promise QUiAbilityPeerImpl::handleCloseRequestFromSystem(
     constexpr auto promiseAutoresolveTimeout = 9s;
     setJsTimeout(
         jsState,
-        [logContextStr, promiseResolveFunc, instanceId](const CallbackInfo &cbInfo) {
+        [logContextStr, promiseResolveFunc, instanceId](const QOhosCallbackInfo &cbInfo) {
             if ((*promiseResolveFunc)(cbInfo.jsState(), CloseAbilityRequestResolution::DontClose)) {
                 qOhosPrintfInfo(
                     "%s: promise resolved by timeout, id: '%s'",
@@ -483,8 +469,8 @@ QNapi::Promise QUiAbilityPeerImpl::handleCloseRequestFromSystem(
                     qOhosPrintfInfo(
                         "%s: requesting promise resolve to %d from Qt thread, id: '%s'",
                         logContextStr.c_str(), static_cast<int>(ohosRequestResolution), instanceId.c_str());
-                    QtOhos::invokeInJsThread(
-                        [logContextStr, promiseResolveFunc, ohosRequestResolution, instanceId](JsState &jsState) {
+                    QOhosJsThreadGateway::invoke(
+                        [logContextStr, promiseResolveFunc, ohosRequestResolution, instanceId](QOhosJsState &jsState) {
                             bool resolveCalled = (*promiseResolveFunc)(jsState, ohosRequestResolution);
                             qOhosPrintfInfo(
                                 "%s: promise resolve to %d, called: %s, id: '%s'",
@@ -509,9 +495,9 @@ void QUiAbilityPeerImpl::handleOnContinueRequestFromSystem(
         m_onContinueRequestsHandler(jsState, wantParamsObj, std::move(resultConsumer));
     } else {
         qOhosPrintfDebug("%s: no handler set, rejecting", Q_FUNC_INFO);
-        QtOhos::invokeInJsThread(
-            [resultConsumer = std::move(resultConsumer)](JsState &jsState) {
-                resultConsumer(jsState, QOhosAbilityOnContinueResult::REJECT);
+        QOhosJsThreadGateway::invoke(
+            [resultConsumer = std::move(resultConsumer)](QOhosJsState &jsState) {
+                resultConsumer(JsState::castFrom(jsState), QOhosAbilityOnContinueResult::REJECT);
             });
     }
 }
@@ -531,11 +517,7 @@ void QUiAbilityPeerImpl::setOnContinueRequestsHandler(
 class QAbilityInstancesManagerImpl final : public QAbilityInstancesManager
 {
 public:
-    explicit QAbilityInstancesManagerImpl(
-        std::shared_ptr<QAbilityEngine> abilityEngine,
-        std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> autoStartedInstanceStartupNotifyFunc);
-
-    std::shared_ptr<QAbilityEngine> abilityEngine() override;
+    QAbilityInstancesManagerImpl();
 
     bool isWantFromThisApp(QNapi::Object appQAbility, QNapi::Object want) const override;
 
@@ -544,7 +526,8 @@ public:
 
     std::optional<std::string> pendingAutoStartedInstanceId() const override;
 
-    void registerPendingAutoStartedInstance() override;
+    void registerPendingAutoStartedInstance(
+        std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc) override;
 
     void startNewInstance(
         QNapi::Object baseQAbility, QObjectThreadSafeRef qwindow,
@@ -566,23 +549,16 @@ private:
         JsState &jsState, const std::string &abilityInstanceId,
         const std::function<std::shared_ptr<QAbilityPeer>(const std::string &, const InstanceStartParams &)> &qAbilityPeerFactory);
 
-    std::shared_ptr<QAbilityEngine> m_abilityEngine;
-    std::shared_ptr<std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)>> m_autoStartedInstanceStartupNotifyFunc;
     std::shared_ptr<std::map<QUiAbilityPeer *, std::weak_ptr<QUiAbilityPeerImpl>>> m_ownedUiAbilityPeers;
     QOhosSupplier<std::string> m_abilityInstanceIdsGenerator;
     std::map<std::string, InstanceStartParams> m_pendingInstancesStartParams;
     std::optional<std::string> m_pendingAutoStartedInstanceId;
 };
 
-QAbilityInstancesManagerImpl::QAbilityInstancesManagerImpl(
-    std::shared_ptr<QAbilityEngine> abilityEngine,
-    std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> autoStartedInstanceStartupNotifyFunc)
-    : m_abilityEngine(abilityEngine)
-    , m_autoStartedInstanceStartupNotifyFunc(moveToSharedPtr(std::move(autoStartedInstanceStartupNotifyFunc)))
-    , m_ownedUiAbilityPeers(std::make_shared<std::map<QUiAbilityPeer *, std::weak_ptr<QUiAbilityPeerImpl>>>())
+QAbilityInstancesManagerImpl::QAbilityInstancesManagerImpl()
+    : m_ownedUiAbilityPeers(std::make_shared<std::map<QUiAbilityPeer *, std::weak_ptr<QUiAbilityPeerImpl>>>())
     , m_abilityInstanceIdsGenerator(makeAbilityInstanceIdsGenerator())
 {
-    registerPendingAutoStartedInstance();
 }
 
 std::optional<std::string> QAbilityInstancesManagerImpl::tryGetQAbilityInstanceIdFromWant(
@@ -590,7 +566,7 @@ std::optional<std::string> QAbilityInstancesManagerImpl::tryGetQAbilityInstanceI
 {
     auto wantParameters = QNapi::getPropOrUndefined(want, "parameters");
     if (wantParameters.IsUndefined())
-        return {};
+        return std::nullopt;
 
     auto instanceIdParam = QNapi::getPropOrUndefined(wantParameters, qAbilityInstanceIdWantParamKey);
 
@@ -617,11 +593,6 @@ std::string QAbilityInstancesManagerImpl::getQAbilityInstanceIdOrPendingAutoStar
         : m_pendingAutoStartedInstanceId.value();
 }
 
-std::shared_ptr<QAbilityEngine> QAbilityInstancesManagerImpl::abilityEngine()
-{
-    return m_abilityEngine;
-}
-
 bool QAbilityInstancesManagerImpl::isWantFromThisApp(QNapi::Object appQAbility, QNapi::Object want) const
 {
     auto wantParameters = QNapi::getPropOrUndefined(want, "parameters");
@@ -631,7 +602,7 @@ bool QAbilityInstancesManagerImpl::isWantFromThisApp(QNapi::Object appQAbility, 
     auto callerAbilityNameParam = QNapi::getPropOrUndefined(wantParameters, callerAbilityNameWantParamKey);
     auto callerBundleNameParam = QNapi::getPropOrUndefined(wantParameters, callerBundleNameWantParamKey);
 
-    auto appAbilityInfo = m_abilityEngine->readAbilityInfo(appQAbility);
+    auto appAbilityInfo = readAbilityInfo(appQAbility);
 
     return
         callerAbilityNameParam.IsString()
@@ -645,7 +616,8 @@ std::optional<std::string> QAbilityInstancesManagerImpl::pendingAutoStartedInsta
     return m_pendingAutoStartedInstanceId;
 }
 
-void QAbilityInstancesManagerImpl::registerPendingAutoStartedInstance()
+void QAbilityInstancesManagerImpl::registerPendingAutoStartedInstance(
+    std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc)
 {
     if (m_pendingAutoStartedInstanceId.has_value()) {
         qOhosReportFatalErrorAndAbort(
@@ -654,6 +626,13 @@ void QAbilityInstancesManagerImpl::registerPendingAutoStartedInstance()
     }
 
     m_pendingAutoStartedInstanceId = m_abilityInstanceIdsGenerator();
+
+    m_pendingInstancesStartParams.emplace(
+        m_pendingAutoStartedInstanceId.value(),
+        InstanceStartParams{
+            .qwindow = QObjectThreadSafeRef(),
+            .startupNotifyFunc = std::move(startupNotifyFunc),
+        });
 
     qOhosPrintfInfo(
         "Registered pending auto-started Ability instance, id='%s'",
@@ -695,7 +674,7 @@ void QAbilityInstancesManagerImpl::startNewInstance(
     m_pendingInstancesStartParams.emplace(instanceId, std::move(startParams));
 
     sendWantToSelfQAbility(
-        m_abilityEngine, baseQAbility, optStartOptions, instanceId,
+        baseQAbility, optStartOptions, instanceId,
         [context](JsState &jsState) {
             context->sendWantFinished = true;
             context->callNotifyIfReady(jsState);
@@ -709,7 +688,7 @@ void QAbilityInstancesManagerImpl::handleStartedUiInstance(
         jsState, getQAbilityInstanceIdOrPendingAutoStartedId(qAbility),
         [&](const std::string &instanceId, const InstanceStartParams &startParams) {
             auto uiAbilityPeer = std::make_shared<QUiAbilityPeerImpl>(
-                jsState, m_abilityEngine, instanceId, startParams.qwindow, qAbility, windowStage);
+                jsState, instanceId, startParams.qwindow, qAbility, windowStage);
             QUiAbilityPeer *uiAbilityPeerKey = uiAbilityPeer.get();
             m_ownedUiAbilityPeers->emplace(uiAbilityPeerKey, uiAbilityPeer);
             return makeSharedPtrWithAttachedExtraData(
@@ -747,19 +726,9 @@ void QAbilityInstancesManagerImpl::handleStartedInstance(
     if (startParamsIter != m_pendingInstancesStartParams.end()) {
         auto startParams = std::move(startParamsIter->second);
         m_pendingInstancesStartParams.erase(startParamsIter);
+        if (abilityInstanceId == m_pendingAutoStartedInstanceId)
+            m_pendingAutoStartedInstanceId.reset();
 
-        auto qAbilityPeer = qAbilityPeerFactory(abilityInstanceId, startParams);
-        QtOhos::addJsQAbilityPeer(qAbilityPeer);
-        startParams.startupNotifyFunc(jsState, qAbilityPeer);
-    } else if (abilityInstanceId == m_pendingAutoStartedInstanceId) {
-        m_pendingAutoStartedInstanceId.reset();
-
-        InstanceStartParams startParams = {
-            .qwindow = QObjectThreadSafeRef(),
-            .startupNotifyFunc = [startupNotifyFunc = m_autoStartedInstanceStartupNotifyFunc](JsState &jsState, std::shared_ptr<QAbilityPeer> qAbilityPeer) {
-                (*startupNotifyFunc)(jsState, qAbilityPeer);
-            },
-        };
         auto qAbilityPeer = qAbilityPeerFactory(abilityInstanceId, startParams);
         QtOhos::addJsQAbilityPeer(qAbilityPeer);
         startParams.startupNotifyFunc(jsState, qAbilityPeer);
@@ -777,6 +746,11 @@ QUiAbilityPeerBackend::QUiAbilityPeerBackend() = default;
 QAbilityInstancesManager::QAbilityInstancesManager() = default;
 
 QAbilityInstancesManager::~QAbilityInstancesManager() = default;
+
+QAbilityInstancesManager &QAbilityInstancesManager::instance(QOhosJsState &jsState)
+{
+    return JsState::castFrom(jsState).getAttachedObjectWithLazyCreate<QAbilityInstancesManagerImpl>();
+}
 
 bool QAbilityInstancesManager::isQtInternalWantFromThisProcess(QNapi::Object want)
 {
@@ -801,11 +775,15 @@ void QAbilityInstancesManager::setLaunchParamOnAbilityObject(
     ability.set(getAbilityLaunchParamPropSymbol(jsState), launchParam);
 }
 
-std::shared_ptr<QAbilityInstancesManager> makeQAbilityInstancesManager(
-    std::shared_ptr<QAbilityEngine> abilityEngine,
-    std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> autoStartedInstanceStartupNotifyFunc)
+QAbilityInfo QAbilityInstancesManager::readAbilityInfo(const QNapi::Object &ability)
 {
-    return std::make_shared<QAbilityInstancesManagerImpl>(abilityEngine, std::move(autoStartedInstanceStartupNotifyFunc));
+    auto abilityInfo = ability.eval<QNapi::Object>("context.abilityInfo");
+
+    return {
+        .name = abilityInfo.get<QNapi::String>("name"),
+        .bundleName = abilityInfo.get<QNapi::String>("bundleName"),
+        .moduleName = abilityInfo.get<QNapi::String>("moduleName"),
+    };
 }
 
 }

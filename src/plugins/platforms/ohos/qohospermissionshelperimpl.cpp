@@ -3,10 +3,11 @@
 
 #include "qohospermissionshelperimpl.h"
 
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 #include <optional>
 #include <qohosapppermissions_p.h>
-#include <qohosenums.h>
+#include <qohosqpaenums.h>
 #include <qohosutils.h>
 #include <render/qwindowproxyregistry.h>
 
@@ -23,9 +24,9 @@ QWindow *getFocusedWindowOrNull()
 }
 
 std::optional<Qt::PermissionStatus> tryMapPermissionStatusFromOhos(
-    QtOhos::enums::ohos::abilityAccessCtrl::PermissionStatus ohosPermissionStatus)
+    QtOhosQpa::enums::ohos::abilityAccessCtrl::PermissionStatus ohosPermissionStatus)
 {
-    using OhosPermissionStatus = QtOhos::enums::ohos::abilityAccessCtrl::PermissionStatus;
+    using OhosPermissionStatus = QtOhosQpa::enums::ohos::abilityAccessCtrl::PermissionStatus;
 
     switch (ohosPermissionStatus) {
     case OhosPermissionStatus::GRANTED:
@@ -38,13 +39,13 @@ std::optional<Qt::PermissionStatus> tryMapPermissionStatusFromOhos(
         return Qt::PermissionStatus::Denied;
     }
 
-    return {};
+    return std::nullopt;
 }
 
-std::optional<QtOhos::enums::ohos::abilityAccessCtrl::PermissionStatus> tryGetSelfPermissionStatus(
-    QtOhos::JsState &jsState, const std::string &permissionName)
+std::optional<QtOhosQpa::enums::ohos::abilityAccessCtrl::PermissionStatus> tryGetSelfPermissionStatus(
+    QOhosJsState &jsState, const std::string &permissionName)
 {
-    using OhosPermissionStatus = QtOhos::enums::ohos::abilityAccessCtrl::PermissionStatus;
+    using OhosPermissionStatus = QtOhosQpa::enums::ohos::abilityAccessCtrl::PermissionStatus;
 
     std::optional<QNapi::Number> optJsPermissionStatusValue;
     try {
@@ -82,8 +83,8 @@ QList<Qt::PermissionStatus> QOhosPermissionsHelperImpl::checkStatusesOfPermissio
     if (permissionNames.isEmpty())
         return {};
 
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &jsState) {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &jsState) {
             QList<Qt::PermissionStatus> statuses;
             for (const auto &permissionName : permissionNames) {
                 auto optPermissionStatus = qAndThen(
@@ -134,8 +135,8 @@ void QOhosPermissionsHelperImpl::requestPermissionsFromUserIfNeeded(
            ? std::optional(QtOhos::QObjectThreadSafeRef(optInstanceMainWindow))
            : std::nullopt;
 
-    QtOhos::invokeInJsThread(
-        [context, permissionNames, optInstanceMainWindowRef](QtOhos::JsState &jsState) {
+    QOhosJsThreadGateway::invoke(
+        [context, permissionNames, optInstanceMainWindowRef](QOhosJsState &jsState) {
             auto optQAbility = QtOhos::tryMapOptMainWindowToQAbility(jsState, optInstanceMainWindowRef);
             if (!optQAbility) {
                 context->resultConsumerQtContextRef.visitInQtThreadIfAlive(
@@ -153,7 +154,7 @@ void QOhosPermissionsHelperImpl::requestPermissionsFromUserIfNeeded(
             }
             QOhosAppPermissions::requestAppPermissionsFromUserWithResult(
                 jsState, optQAbility.value(), permissionNames,
-                [context](QtOhos::JsState &, std::vector<QOhosPermissionsHelper::PermissionRequestResult> result) {
+                [context](QOhosJsState &, std::vector<QOhosPermissionsHelper::PermissionRequestResult> result) {
                     context->resultConsumerQtContextRef.visitInQtThreadIfAlive(
                         [context, appPermissionResults = result](auto &) {
                             QList<PermissionRequestResult> appPermResults;
@@ -195,7 +196,7 @@ void QOhosPermissionsHelperImpl::requestPermissionsOnSettingIfNeeded(
            ? std::optional(QtOhos::QObjectThreadSafeRef(optInstanceMainWindow))
            : std::nullopt;
 
-    QtOhos::invokeInJsThread(
+    QOhosJsThreadGateway::invoke(
         [context, permissionNames, optInstanceMainWindowRef](auto &jsState) {
             auto optQAbility = QtOhos::tryMapOptMainWindowToQAbility(jsState, optInstanceMainWindowRef);
             if (!optQAbility) {
@@ -208,7 +209,7 @@ void QOhosPermissionsHelperImpl::requestPermissionsOnSettingIfNeeded(
             }
             QOhosAppPermissions::requestAppPermissionsOnSetting(
                 jsState, optQAbility.value(), permissionNames,
-                [context](QtOhos::JsState &, std::vector<bool> permissionsGranted) {
+                [context](QOhosJsState &, std::vector<bool> permissionsGranted) {
                     context->resultConsumerQtContextRef.visitInQtThreadIfAlive(
                         [context, permissionsGranted](auto &) {
                             QList<bool> qPermissionsGranted(

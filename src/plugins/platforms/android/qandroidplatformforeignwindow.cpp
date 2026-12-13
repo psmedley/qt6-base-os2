@@ -54,7 +54,7 @@ void QAndroidPlatformForeignWindow::setVisible(bool visible)
         return;
 
     QtAndroid::setViewVisibility(m_view.object(), visible);
-    m_nativeQtWindow.callMethod<void>("setVisible", visible);
+    updateNativeWindow(visible);
 
     if (!visible && m_nativeViewInserted) {
         m_nativeQtWindow.callMethod<void>("removeNativeView");
@@ -62,12 +62,21 @@ void QAndroidPlatformForeignWindow::setVisible(bool visible)
     } else if (!m_nativeViewInserted) {
         addViewToWindow();
     }
+    sendChildExposeEvents();
+}
+
+bool QAndroidPlatformForeignWindow::isExposed() const
+{
+    // A native view is on screen while shown, it has no Surface of Qt's.
+    const auto state = qApp->applicationState();
+    return window()->isVisible()
+            && (state == Qt::ApplicationInactive || state == Qt::ApplicationActive);
 }
 
 void QAndroidPlatformForeignWindow::applicationStateChanged(Qt::ApplicationState state)
 {
     if (!isEmbeddingContainer()) {
-        if (state <= Qt::ApplicationHidden
+        if ((state == Qt::ApplicationHidden || state == Qt::ApplicationSuspended)
                 && m_nativeViewInserted) {
             m_nativeQtWindow.callMethod<void>("removeNativeView");
             m_nativeViewInserted = false;

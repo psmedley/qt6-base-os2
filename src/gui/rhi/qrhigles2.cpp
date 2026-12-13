@@ -97,7 +97,7 @@ QT_BEGIN_NAMESPACE
     shareContext can be set to an existing QOpenGLContext. Alternatively,
     Qt::AA_ShareOpenGLContexts is honored as well, when enabled.
 
-    \section2 Working with existing OpenGL contexts
+    \section1 Working with existing OpenGL contexts
 
     When interoperating with another graphics engine, it may be necessary to
     get a QRhi instance that uses the same OpenGL context. This can be achieved
@@ -1308,7 +1308,10 @@ void QRhiGles2::destroy()
         for (uint shader : std::as_const(m_shaderCache))
             f->glDeleteShader(shader);
         m_shaderCache.clear();
+
+        releaseBufferNameCache();
     }
+    bufferNameCacheCount = 0; // clear even when the context is lost
 
     if (!importedContext) {
         delete ctx;
@@ -1316,6 +1319,24 @@ void QRhiGles2::destroy()
     }
 
     f = nullptr;
+}
+
+GLuint QRhiGles2::genBuffer()
+{
+    if (!bufferNameCacheCount) {
+        bufferNameCache.fill(0);
+        f->glGenBuffers(GLsizei(bufferNameCache.size()), bufferNameCache.data());
+        bufferNameCacheCount = int(bufferNameCache.size());
+    }
+    return bufferNameCache[--bufferNameCacheCount];
+}
+
+void QRhiGles2::releaseBufferNameCache()
+{
+    if (bufferNameCacheCount) {
+        f->glDeleteBuffers(GLsizei(bufferNameCacheCount), bufferNameCache.data());
+        bufferNameCacheCount = 0;
+    }
 }
 
 void QRhiGles2::executeDeferredReleases()
@@ -1431,8 +1452,9 @@ static inline void toGlTextureFormat(QRhiTexture::Format format, const QRhiGles2
         *gltype = GL_UNSIGNED_SHORT;
         break;
     case QRhiTexture::R8:
-        *glintformat = GL_R8;
-        *glsizedintformat = *glintformat;
+        // GL_EXT_texture_rg on ES 2.0 only accepts unsized GL_RED here; same split as RGBA8 above.
+        *glintformat = caps.gles && caps.ctxMajor < 3 ? GL_RED : GL_R8;
+        *glsizedintformat = GL_R8;
         *glformat = GL_RED;
         *gltype = GL_UNSIGNED_BYTE;
         break;
@@ -1449,8 +1471,8 @@ static inline void toGlTextureFormat(QRhiTexture::Format format, const QRhiGles2
         *gltype = GL_UNSIGNED_BYTE;
         break;
     case QRhiTexture::RG8:
-        *glintformat = GL_RG8;
-        *glsizedintformat = *glintformat;
+        *glintformat = caps.gles && caps.ctxMajor < 3 ? GL_RG : GL_RG8;
+        *glsizedintformat = GL_RG8;
         *glformat = GL_RG;
         *gltype = GL_UNSIGNED_BYTE;
         break;
@@ -1828,6 +1850,8 @@ void QRhiGles2::releaseCachedResources()
     m_shaderCache.clear();
 
     m_pipelineCache.clear();
+
+    releaseBufferNameCache();
 }
 
 bool QRhiGles2::isDeviceLost() const
@@ -1848,14 +1872,14 @@ QByteArray QRhiGles2::pipelineCacheData()
 {
     Q_STATIC_ASSERT(sizeof(QGles2PipelineCacheDataHeader) == 256);
 
-    if (m_pipelineCache.isEmpty())
+    if (m_pipelineCache.data.isEmpty())
         return QByteArray();
 
     QGles2PipelineCacheDataHeader header;
     memset(&header, 0, sizeof(header));
     header.rhiId = pipelineCacheRhiId();
     header.arch = quint32(sizeof(void*));
-    header.programBinaryCount = m_pipelineCache.size();
+    header.programBinaryCount = m_pipelineCache.data.size();
     const size_t driverStrLen = qMin(sizeof(header.driver) - 1, size_t(driverInfoStruct.deviceName.size()));
     if (driverStrLen)
         memcpy(header.driver, driverInfoStruct.deviceName.constData(), driverStrLen);
@@ -1863,7 +1887,7 @@ QByteArray QRhiGles2::pipelineCacheData()
 
     const size_t dataOffset = sizeof(header);
     size_t dataSize = 0;
-    for (auto it = m_pipelineCache.cbegin(), end = m_pipelineCache.cend(); it != end; ++it) {
+    for (auto it = m_pipelineCache.data.cbegin(), end = m_pipelineCache.data.cend(); it != end; ++it) {
         dataSize += sizeof(quint32) + it.key().size()
                   + sizeof(quint32) + it->data.size()
                   + sizeof(quint32);
@@ -1871,7 +1895,7 @@ QByteArray QRhiGles2::pipelineCacheData()
 
     QByteArray buf(dataOffset + dataSize, Qt::Uninitialized);
     char *p = buf.data() + dataOffset;
-    for (auto it = m_pipelineCache.cbegin(), end = m_pipelineCache.cend(); it != end; ++it) {
+    for (auto it = m_pipelineCache.data.cbegin(), end = m_pipelineCache.data.cend(); it != end; ++it) {
         const QByteArray key = it.key();
         const QByteArray data = it->data;
         const quint32 format = it->format;
@@ -1951,10 +1975,10 @@ void QRhiGles2::setPipelineCacheData(const QByteArray &data)
             m_pipelineCache.clear();
             return;
         }
-        m_pipelineCache.insert(std::move(key), { format, std::move(binary) }); // ### C++20: emplace
+        m_pipelineCache.insertWithCapacityLimit(key, { format, binary });
     }
 
-    qCDebug(QRHI_LOG_INFO, "Seeded pipeline cache with %d program binaries", int(m_pipelineCache.size()));
+    qCDebug(QRHI_LOG_INFO, "Seeded pipeline cache with %d program binaries", int(m_pipelineCache.data.size()));
 }
 
 QRhiRenderBuffer *QRhiGles2::createRenderBuffer(QRhiRenderBuffer::Type type, const QSize &pixelSize,
@@ -2893,12 +2917,8 @@ void QRhiGles2::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
         const QRhiResourceUpdateBatchPrivate::TextureOp &u(ud->textureOps[opIdx]);
         if (u.type == QRhiResourceUpdateBatchPrivate::TextureOp::Upload) {
             QGles2Texture *texD = QRHI_RES(QGles2Texture, u.dst);
-            for (int layer = 0, maxLayer = u.subresDesc.size(); layer < maxLayer; ++layer) {
-                for (int level = 0; level < QRhi::MAX_MIP_LEVELS; ++level) {
-                    for (const QRhiTextureSubresourceUploadDescription &subresDesc : std::as_const(u.subresDesc[layer][level]))
-                        enqueueSubresUpload(texD, cbD, layer, level, subresDesc);
-                }
-            }
+            for (const auto &subres : u.subresDesc)
+                enqueueSubresUpload(texD, cbD, subres.layer, subres.level, subres.desc);
             texD->specified = true;
         } else if (u.type == QRhiResourceUpdateBatchPrivate::TextureOp::Copy) {
             Q_ASSERT(u.src && u.dst);
@@ -3400,6 +3420,7 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
             }
             if (vao)
                 f->glBindVertexArray(0);
+            f->glBindFramebuffer(GL_FRAMEBUFFER, ctx->defaultFramebufferObject());
             if (cmd.args.endFrame.timestampQuery)
                 glQueryCounter(cmd.args.endFrame.timestampQuery, GL_TIMESTAMP);
             break;
@@ -3915,7 +3936,10 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                     f->glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmpBuf.data());
                     const quint8 *srcBase = reinterpret_cast<const quint8 *>(tmpBuf.constData());
                     quint8 *dstBase = reinterpret_cast<quint8 *>(result->data.data());
-                    const int componentIndex = isFeatureSupported(QRhi::RedOrAlpha8IsRed) ? 0 : 3;
+                    const int componentIndex = result->format == QRhiTexture::R8
+                            || isFeatureSupported(QRhi::RedOrAlpha8IsRed)
+                            ? 0
+                            : 3;
                     for (int y = 0; y < h; ++y) {
                         const quint8 *src = srcBase + y * w * 4;
                         quint8 *dst = dstBase + y * w;
@@ -3939,8 +3963,10 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                     f->glReadPixels(x, y, w, h, glformat, gltype, result->data.data());
                 }
             } else {
-                result->data.resizeForOverwrite(w * h * 4);
-                result->data.fill('\0');
+                // this level can't be read back; return a zero-filled image sized for the format
+                quint32 byteSize = 0;
+                textureFormatInfo(result->format, result->pixelSize, nullptr, &byteSize, nullptr);
+                result->data.fill('\0', byteSize);
             }
             if (fbo) {
                 f->glBindFramebuffer(GL_FRAMEBUFFER, ctx->defaultFramebufferObject());
@@ -4030,11 +4056,18 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
             f->glGenFramebuffers(2, fbo);
             f->glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
             const bool ds = cmd.args.blitFromRenderbuffer.isDepthStencil;
+            const bool hasStencil = ds && cmd.args.blitFromRenderbuffer.hasStencil;
             if (ds) {
                 f->glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                              GL_RENDERBUFFER, cmd.args.blitFromRenderbuffer.renderbuffer);
-                f->glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                             GL_RENDERBUFFER, cmd.args.blitFromRenderbuffer.renderbuffer);
+                if (hasStencil) {
+                    // With a packed depth-stencil renderbuffer stencilRenderbuffer is 0.
+                    const GLuint srcStencilRb = cmd.args.blitFromRenderbuffer.stencilRenderbuffer
+                            ? cmd.args.blitFromRenderbuffer.stencilRenderbuffer
+                            : cmd.args.blitFromRenderbuffer.renderbuffer;
+                    f->glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                                 GL_RENDERBUFFER, srcStencilRb);
+                }
             } else {
                 f->glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                              GL_RENDERBUFFER, cmd.args.blitFromRenderbuffer.renderbuffer);
@@ -4046,10 +4079,12 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                                                 cmd.args.blitFromRenderbuffer.dstTexture,
                                                 cmd.args.blitFromRenderbuffer.dstLevel,
                                                 cmd.args.blitFromRenderbuffer.dstLayer);
-                    f->glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                                cmd.args.blitFromRenderbuffer.dstTexture,
-                                                cmd.args.blitFromRenderbuffer.dstLevel,
-                                                cmd.args.blitFromRenderbuffer.dstLayer);
+                    if (hasStencil) {
+                        f->glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                                    cmd.args.blitFromRenderbuffer.dstTexture,
+                                                    cmd.args.blitFromRenderbuffer.dstLevel,
+                                                    cmd.args.blitFromRenderbuffer.dstLayer);
+                    }
                 } else {
                     f->glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                                 cmd.args.blitFromRenderbuffer.dstTexture,
@@ -4060,8 +4095,10 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                 if (ds) {
                     f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, cmd.args.blitFromRenderbuffer.target,
                                             cmd.args.blitFromRenderbuffer.dstTexture, cmd.args.blitFromRenderbuffer.dstLevel);
-                    f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, cmd.args.blitFromRenderbuffer.target,
-                                            cmd.args.blitFromRenderbuffer.dstTexture, cmd.args.blitFromRenderbuffer.dstLevel);
+                    if (hasStencil) {
+                        f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, cmd.args.blitFromRenderbuffer.target,
+                                                cmd.args.blitFromRenderbuffer.dstTexture, cmd.args.blitFromRenderbuffer.dstLevel);
+                    }
                 } else {
                     f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cmd.args.blitFromRenderbuffer.target,
                                             cmd.args.blitFromRenderbuffer.dstTexture, cmd.args.blitFromRenderbuffer.dstLevel);
@@ -4072,9 +4109,11 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                 const GLenum noBuf = GL_NONE;
                 f->glDrawBuffers(1, &noBuf);
             }
+            const GLbitfield rbBlitMask = ds ? (GL_DEPTH_BUFFER_BIT | (hasStencil ? GL_STENCIL_BUFFER_BIT : 0))
+                                             : GL_COLOR_BUFFER_BIT;
             f->glBlitFramebuffer(0, 0, cmd.args.blitFromRenderbuffer.w, cmd.args.blitFromRenderbuffer.h,
                                  0, 0, cmd.args.blitFromRenderbuffer.w, cmd.args.blitFromRenderbuffer.h,
-                                 ds ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
+                                 rbBlitMask,
                                  GL_NEAREST); // Qt 5 used Nearest when resolving samples, stick to that
             f->glBindFramebuffer(GL_FRAMEBUFFER, ctx->defaultFramebufferObject());
             f->glDeleteFramebuffers(2, fbo);
@@ -4090,16 +4129,19 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
             f->glGenFramebuffers(2, fbo);
             f->glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
             const bool ds = cmd.args.blitFromTexture.isDepthStencil;
+            const bool hasStencil = ds && cmd.args.blitFromTexture.hasStencil;
             if (cmd.args.blitFromTexture.srcTarget == GL_TEXTURE_2D_MULTISAMPLE_ARRAY) {
                 if (ds) {
                     f->glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                                  cmd.args.blitFromTexture.srcTexture,
                                                  cmd.args.blitFromTexture.srcLevel,
                                                  cmd.args.blitFromTexture.srcLayer);
-                    f->glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                                 cmd.args.blitFromTexture.srcTexture,
-                                                 cmd.args.blitFromTexture.srcLevel,
-                                                 cmd.args.blitFromTexture.srcLayer);
+                    if (hasStencil) {
+                        f->glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                                     cmd.args.blitFromTexture.srcTexture,
+                                                     cmd.args.blitFromTexture.srcLevel,
+                                                     cmd.args.blitFromTexture.srcLayer);
+                    }
                 } else {
                     f->glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                                  cmd.args.blitFromTexture.srcTexture,
@@ -4110,8 +4152,10 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                 if (ds) {
                     f->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, cmd.args.blitFromTexture.srcTarget,
                                               cmd.args.blitFromTexture.srcTexture, cmd.args.blitFromTexture.srcLevel);
-                    f->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, cmd.args.blitFromTexture.srcTarget,
-                                              cmd.args.blitFromTexture.srcTexture, cmd.args.blitFromTexture.srcLevel);
+                    if (hasStencil) {
+                        f->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, cmd.args.blitFromTexture.srcTarget,
+                                                  cmd.args.blitFromTexture.srcTexture, cmd.args.blitFromTexture.srcLevel);
+                    }
                 } else {
                     f->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cmd.args.blitFromTexture.srcTarget,
                                               cmd.args.blitFromTexture.srcTexture, cmd.args.blitFromTexture.srcLevel);
@@ -4124,10 +4168,12 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                                                  cmd.args.blitFromTexture.dstTexture,
                                                  cmd.args.blitFromTexture.dstLevel,
                                                  cmd.args.blitFromTexture.dstLayer);
-                    f->glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                                 cmd.args.blitFromTexture.dstTexture,
-                                                 cmd.args.blitFromTexture.dstLevel,
-                                                 cmd.args.blitFromTexture.dstLayer);
+                    if (hasStencil) {
+                        f->glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                                     cmd.args.blitFromTexture.dstTexture,
+                                                     cmd.args.blitFromTexture.dstLevel,
+                                                     cmd.args.blitFromTexture.dstLayer);
+                    }
                 } else {
                     f->glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                                  cmd.args.blitFromTexture.dstTexture,
@@ -4138,8 +4184,10 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                 if (ds) {
                     f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, cmd.args.blitFromTexture.dstTarget,
                                               cmd.args.blitFromTexture.dstTexture, cmd.args.blitFromTexture.dstLevel);
-                    f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, cmd.args.blitFromTexture.dstTarget,
-                                              cmd.args.blitFromTexture.dstTexture, cmd.args.blitFromTexture.dstLevel);
+                    if (hasStencil) {
+                        f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, cmd.args.blitFromTexture.dstTarget,
+                                                  cmd.args.blitFromTexture.dstTexture, cmd.args.blitFromTexture.dstLevel);
+                    }
                 } else {
                     f->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cmd.args.blitFromTexture.dstTarget,
                                               cmd.args.blitFromTexture.dstTexture, cmd.args.blitFromTexture.dstLevel);
@@ -4150,9 +4198,11 @@ void QRhiGles2::executeCommandBuffer(QRhiCommandBuffer *cb)
                 const GLenum noBuf = GL_NONE;
                 f->glDrawBuffers(1, &noBuf);
             }
+            const GLbitfield texBlitMask = ds ? (GL_DEPTH_BUFFER_BIT | (hasStencil ? GL_STENCIL_BUFFER_BIT : 0))
+                                              : GL_COLOR_BUFFER_BIT;
             f->glBlitFramebuffer(0, 0, cmd.args.blitFromTexture.w, cmd.args.blitFromTexture.h,
                                  0, 0, cmd.args.blitFromTexture.w, cmd.args.blitFromTexture.h,
-                                 ds ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
+                                 texBlitMask,
                                  GL_NEAREST); // Qt 5 used Nearest when resolving samples, stick to that
             f->glBindFramebuffer(GL_FRAMEBUFFER, ctx->defaultFramebufferObject());
             f->glDeleteFramebuffers(2, fbo);
@@ -5085,7 +5135,7 @@ void QRhiGles2::beginPass(QRhiCommandBuffer *cb,
     clearCmd.args.clear.s = depthStencilClearValue.stencilClearValue();
 
     cbD->recordingPass = QGles2CommandBuffer::RenderPass;
-    cbD->passNeedsResourceTracking = !flags.testFlag(QRhiCommandBuffer::DoNotTrackResourcesForCompute);
+    cbD->passNeedsResourceTracking = !flags.testFlag(QRhiCommandBuffer::DoNotTrackResourcesForCompute) && caps.compute;
     cbD->currentTarget = rt;
 
     cbD->resetCachedState();
@@ -5120,6 +5170,7 @@ void QRhiGles2::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
                     QGles2CommandBuffer::Command &cmd(cbD->commands.get());
                     cmd.cmd = QGles2CommandBuffer::Command::BlitFromRenderbuffer;
                     cmd.args.blitFromRenderbuffer.renderbuffer = rbD->renderbuffer;
+                    cmd.args.blitFromRenderbuffer.stencilRenderbuffer = 0;
                     cmd.args.blitFromRenderbuffer.w = size.width();
                     cmd.args.blitFromRenderbuffer.h = size.height();
                     if (resolveTexD->m_flags.testFlag(QRhiTexture::CubeMap))
@@ -5132,6 +5183,7 @@ void QRhiGles2::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
                         || resolveTexD->m_flags.testFlag(QRhiTexture::TextureArray);
                     cmd.args.blitFromRenderbuffer.dstLayer = hasZ ? colorAtt.resolveLayer() : 0;
                     cmd.args.blitFromRenderbuffer.isDepthStencil = false;
+                    cmd.args.blitFromRenderbuffer.hasStencil = false;
                 }
             } else if (caps.glesMultisampleRenderToTexture) {
                 // Nothing to do, resolving into colorAtt.resolveTexture() is automatic,
@@ -5170,6 +5222,7 @@ void QRhiGles2::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
                     if (resolveTexD->m_flags.testFlag(QRhiTexture::ThreeDimensional) || resolveTexD->m_flags.testFlag(QRhiTexture::TextureArray))
                         cmd.args.blitFromTexture.dstLayer = dstLayer;
                     cmd.args.blitFromTexture.isDepthStencil = false;
+                    cmd.args.blitFromTexture.hasStencil = false;
                 }
             }
         }
@@ -5182,6 +5235,7 @@ void QRhiGles2::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
                 QGles2CommandBuffer::Command &cmd(cbD->commands.get());
                 cmd.cmd = QGles2CommandBuffer::Command::BlitFromRenderbuffer;
                 cmd.args.blitFromRenderbuffer.renderbuffer = rbD->renderbuffer;
+                cmd.args.blitFromRenderbuffer.stencilRenderbuffer = rbD->stencilRenderbuffer;
                 cmd.args.blitFromRenderbuffer.w = size.width();
                 cmd.args.blitFromRenderbuffer.h = size.height();
                 cmd.args.blitFromRenderbuffer.target = depthResolveTexD->target;
@@ -5189,10 +5243,16 @@ void QRhiGles2::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
                 cmd.args.blitFromRenderbuffer.dstLevel = 0;
                 cmd.args.blitFromRenderbuffer.dstLayer = 0;
                 cmd.args.blitFromRenderbuffer.isDepthStencil = true;
+                // The renderbuffer always has stencil, but the destination may
+                // be depth-only, in which case attaching it to
+                // GL_STENCIL_ATTACHMENT would make the framebuffer incomplete.
+                cmd.args.blitFromRenderbuffer.hasStencil = isStencilSupportingFormat(depthResolveTexD->format());
             } else if (caps.glesMultisampleRenderToTexture) {
                 // Nothing to do, resolving into depthResolveTexture() is automatic.
             } else {
                 QGles2Texture *depthTexD = QRHI_RES(QGles2Texture, rtTex->m_desc.depthTexture());
+                // Only involve the stencil when both sides actually have it.
+                const bool hasStencil = isStencilSupportingFormat(depthTexD->format()) && isStencilSupportingFormat(depthResolveTexD->format());
                 const int resolveCount = depthTexD->arraySize() >= 2 ? depthTexD->arraySize() : 1;
                 for (int resolveIdx = 0; resolveIdx < resolveCount; ++resolveIdx) {
                     QGles2CommandBuffer::Command &cmd(cbD->commands.get());
@@ -5208,6 +5268,7 @@ void QRhiGles2::endPass(QRhiCommandBuffer *cb, QRhiResourceUpdateBatch *resource
                     cmd.args.blitFromTexture.dstLevel = 0;
                     cmd.args.blitFromTexture.dstLayer = resolveIdx;
                     cmd.args.blitFromTexture.isDepthStencil = true;
+                    cmd.args.blitFromTexture.hasStencil = hasStencil;
                 }
             }
         }
@@ -5758,7 +5819,7 @@ QRhiGles2::ProgramCacheResult QRhiGles2::tryLoadFromDiskOrPipelineCache(const QR
     const bool legacyDiskCacheEnabled = isProgramBinaryDiskCacheEnabled();
 
     // QRhi's own (set)PipelineCacheData()
-    const bool pipelineCacheEnabled = caps.programBinary && !m_pipelineCache.isEmpty();
+    const bool pipelineCacheEnabled = caps.programBinary && !m_pipelineCache.data.isEmpty();
 
     // calculating the cache key based on the source code is common for both types of caches
     if (legacyDiskCacheEnabled || pipelineCacheEnabled) {
@@ -5808,8 +5869,8 @@ QRhiGles2::ProgramCacheResult QRhiGles2::tryLoadFromDiskOrPipelineCache(const QR
         // setPipelineCacheData and there's a hit, then no need to go to the
         // filesystem at all.
         if (pipelineCacheEnabled) {
-            auto it = m_pipelineCache.constFind(*cacheKey);
-            if (it != m_pipelineCache.constEnd()) {
+            auto it = m_pipelineCache.data.constFind(*cacheKey);
+            if (it != m_pipelineCache.data.constEnd()) {
                 GLenum err;
                 for ( ; ; ) {
                     err = f->glGetError();
@@ -5855,7 +5916,7 @@ void QRhiGles2::trySaveToPipelineCache(GLuint program, const QByteArray &cacheKe
     // This handles our own simulated "pipeline cache". (specific to QRhi, not
     // shared with legacy QOpenGL* stuff)
 
-    if (caps.programBinary && (force || !m_pipelineCache.contains(cacheKey))) {
+    if (caps.programBinary && (force || !m_pipelineCache.data.contains(cacheKey))) {
         GLint blobSize = 0;
         f->glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &blobSize);
         QByteArray blob(blobSize, Qt::Uninitialized);
@@ -5863,7 +5924,7 @@ void QRhiGles2::trySaveToPipelineCache(GLuint program, const QByteArray &cacheKe
         GLenum binaryFormat = 0;
         f->glGetProgramBinary(program, blobSize, &outSize, &binaryFormat, blob.data());
         if (blobSize == outSize)
-            m_pipelineCache.insert(cacheKey, { binaryFormat, blob });
+            m_pipelineCache.insertWithCapacityLimit(cacheKey, { binaryFormat, blob });
     }
 }
 
@@ -5925,7 +5986,7 @@ bool QGles2Buffer::create()
     else if (m_usage.testFlag(QRhiBuffer::IndirectBuffer))
         targetForDataOps = GL_DRAW_INDIRECT_BUFFER;
 
-    rhiD->f->glGenBuffers(1, &buffer);
+    buffer = rhiD->genBuffer();
     rhiD->f->glBindBuffer(targetForDataOps, buffer);
     rhiD->f->glBufferData(targetForDataOps, nonZeroSize, nullptr, m_type == Dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
 
@@ -6681,6 +6742,22 @@ bool QGles2TextureRenderTarget::create()
         }
     }
 
+    if (hasDepthStencil && m_desc.depthResolveTexture()) {
+        const QRhiTexture::Format dstFormat = m_desc.depthResolveTexture()->format();
+        QRhiTexture::Format srcFormat = QRhiTexture::UnknownFormat;
+        if (m_desc.depthStencilBuffer())
+            srcFormat = QRhiTexture::D24S8;
+        else if (!rhiD->caps.glesMultisampleRenderToTexture)
+            srcFormat = m_desc.depthTexture()->format();
+        // else resolving is automatic
+        if (srcFormat != QRhiTexture::UnknownFormat && srcFormat != dstFormat) {
+            qWarning("Multisample depth-stencil source format %d does not match the "
+                     "depthResolveTexture format %d. OpenGL cannot blit between different depth formats; "
+                     "the depth contents will not be resolved.",
+                     int(srcFormat), int(dstFormat));
+        }
+    }
+
     if (hasDepthStencil) {
         if (m_desc.depthStencilBuffer()) {
             QGles2RenderBuffer *depthRbD = QRHI_RES(QGles2RenderBuffer, m_desc.depthStencilBuffer());
@@ -7225,8 +7302,12 @@ QGles2SwapChain::~QGles2SwapChain()
 void QGles2SwapChain::destroy()
 {
     QRHI_RES_RHI(QRhiGles2);
-    if (rhiD)
+    if (rhiD) {
+        // Don't leave the window surface bound, the platform may destroy it next.
+        if (surface && currentSurfaceForCurrentContext(rhiD->ctx) == surface)
+            rhiD->ctx->doneCurrent();
         rhiD->unregisterResource(this);
+    }
 }
 
 QRhiCommandBuffer *QGles2SwapChain::currentFrameCommandBuffer()

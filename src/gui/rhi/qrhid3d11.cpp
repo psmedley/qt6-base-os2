@@ -822,18 +822,18 @@ struct QD3D11PipelineCacheDataHeader
 QByteArray QRhiD3D11::pipelineCacheData()
 {
     QByteArray data;
-    if (m_bytecodeCache.isEmpty())
+    if (m_bytecodeCache.data.isEmpty())
         return data;
 
     QD3D11PipelineCacheDataHeader header;
     memset(&header, 0, sizeof(header));
     header.rhiId = pipelineCacheRhiId();
     header.arch = quint32(sizeof(void*));
-    header.count = m_bytecodeCache.count();
+    header.count = m_bytecodeCache.data.count();
 
     const size_t dataOffset = sizeof(header);
     size_t dataSize = 0;
-    for (auto it = m_bytecodeCache.cbegin(), end = m_bytecodeCache.cend(); it != end; ++it) {
+    for (auto it = m_bytecodeCache.data.cbegin(), end = m_bytecodeCache.data.cend(); it != end; ++it) {
         BytecodeCacheKey key = it.key();
         QByteArray bytecode = it.value();
         dataSize +=
@@ -846,7 +846,7 @@ QByteArray QRhiD3D11::pipelineCacheData()
 
     QByteArray buf(dataOffset + dataSize, Qt::Uninitialized);
     char *p = buf.data() + dataOffset;
-    for (auto it = m_bytecodeCache.cbegin(), end = m_bytecodeCache.cend(); it != end; ++it) {
+    for (auto it = m_bytecodeCache.data.cbegin(), end = m_bytecodeCache.data.cend(); it != end; ++it) {
         BytecodeCacheKey key = it.key();
         QByteArray bytecode = it.value();
 
@@ -939,10 +939,10 @@ void QRhiD3D11::setPipelineCacheData(const QByteArray &data)
         }
         cacheKey.compileFlags = flags;
 
-        m_bytecodeCache.insert(cacheKey, bytecode);
+        m_bytecodeCache.insertWithCapacityLimit(cacheKey, bytecode);
     }
 
-    qCDebug(QRHI_LOG_INFO, "Seeded bytecode cache with %d shaders", int(m_bytecodeCache.count()));
+    qCDebug(QRHI_LOG_INFO, "Seeded bytecode cache with %d shaders", int(m_bytecodeCache.data.count()));
 }
 
 QRhiRenderBuffer *QRhiD3D11::createRenderBuffer(QRhiRenderBuffer::Type type, const QSize &pixelSize,
@@ -2013,12 +2013,8 @@ void QRhiD3D11::enqueueResourceUpdates(QRhiCommandBuffer *cb, QRhiResourceUpdate
         const QRhiResourceUpdateBatchPrivate::TextureOp &u(ud->textureOps[opIdx]);
         if (u.type == QRhiResourceUpdateBatchPrivate::TextureOp::Upload) {
             QD3D11Texture *texD = QRHI_RES(QD3D11Texture, u.dst);
-            for (int layer = 0, maxLayer = u.subresDesc.count(); layer < maxLayer; ++layer) {
-                for (int level = 0; level < QRhi::MAX_MIP_LEVELS; ++level) {
-                    for (const QRhiTextureSubresourceUploadDescription &subresDesc : std::as_const(u.subresDesc[layer][level]))
-                        enqueueSubresUpload(texD, cbD, layer, level, subresDesc);
-                }
-            }
+            for (const auto &subres : u.subresDesc)
+                enqueueSubresUpload(texD, cbD, subres.layer, subres.level, subres.desc);
         } else if (u.type == QRhiResourceUpdateBatchPrivate::TextureOp::Copy) {
             Q_ASSERT(u.src && u.dst);
             QD3D11Texture *srcD = QRHI_RES(QD3D11Texture, u.src);
@@ -4732,8 +4728,8 @@ QByteArray QRhiD3D11::compileHlslShaderSource(const QShader &shader, QShader::Va
         cacheKey.target = target;
         cacheKey.entryPoint = hlslSource.entryPoint();
         cacheKey.compileFlags = flags;
-        auto cacheIt = m_bytecodeCache.constFind(cacheKey);
-        if (cacheIt != m_bytecodeCache.constEnd())
+        auto cacheIt = m_bytecodeCache.data.constFind(cacheKey);
+        if (cacheIt != m_bytecodeCache.data.constEnd())
             return cacheIt.value();
     }
 
@@ -4764,7 +4760,7 @@ QByteArray QRhiD3D11::compileHlslShaderSource(const QShader &shader, QShader::Va
     bytecode->Release();
 
     if (rhiFlags.testFlag(QRhi::EnablePipelineCacheDataSave))
-        m_bytecodeCache.insert(cacheKey, result);
+        m_bytecodeCache.insertWithCapacityLimit(cacheKey, result);
 
     return result;
 }
@@ -5228,16 +5224,6 @@ void QD3D11SwapChain::releaseBuffers()
 
 void QD3D11SwapChain::destroy()
 {
-    if (!swapChain)
-        return;
-
-    releaseBuffers();
-
-    timestamps.destroy();
-
-    swapChain->Release();
-    swapChain = nullptr;
-
     if (dcompVisual) {
         dcompVisual->Release();
         dcompVisual = nullptr;
@@ -5247,6 +5233,16 @@ void QD3D11SwapChain::destroy()
         dcompTarget->Release();
         dcompTarget = nullptr;
     }
+
+    if (!swapChain)
+        return;
+
+    releaseBuffers();
+
+    timestamps.destroy();
+
+    swapChain->Release();
+    swapChain = nullptr;
 
     if (frameLatencyWaitableObject) {
         CloseHandle(frameLatencyWaitableObject);

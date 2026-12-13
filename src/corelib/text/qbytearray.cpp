@@ -34,6 +34,7 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <limits>
 #include <QtCore/q26numeric.h>
 #include <string>
 
@@ -428,7 +429,7 @@ static const quint16 crc_tbl[16] = {
 
 /*!
     \relates QByteArray
-    \since 5.9
+    \since 6.0
 
     Returns the CRC-16 checksum of \a data.
 
@@ -468,6 +469,13 @@ quint16 qChecksum(QByteArrayView data, Qt::ChecksumType standard)
     }
     return crc & 0xffff;
 }
+
+/*!
+    \fn quint16 qChecksum(const char *s, qsizetype len, Qt::ChecksumType standard)
+    \relates QByteArray
+    \since 5.9
+    \deprecated [6.0] Use the QByteArrayView overload instead.
+*/
 
 /*!
     \fn QByteArray qCompress(const QByteArray& data, int compressionLevel)
@@ -742,7 +750,7 @@ QByteArray qUncompress(const uchar* data, qsizetype nbytes)
     if (nbytes < HeaderSize)
         return invalidCompressedData();
 
-    const auto expectedSize = qFromBigEndian<CompressSizeHint_t>(data);
+    auto expectedSize = qFromBigEndian<CompressSizeHint_t>(data);
     if (nbytes == HeaderSize) {
         if (expectedSize != 0)
             return invalidCompressedData();
@@ -750,6 +758,20 @@ QByteArray qUncompress(const uchar* data, qsizetype nbytes)
     }
 
     constexpr auto MaxDecompressedSize = size_t(QByteArray::maxSize());
+
+    // The header comes from the (possibly untrusted) input, so don't let it
+    // trigger a huge allocation: deflate can't produce more than ~1032 bytes
+    // out of one byte of input. If the hint is bigger than that, it's wrong
+    // anyway; the output buffer grows as needed.
+    constexpr size_t MaxCompressionRatio = 1032;
+    constexpr size_t Slack = 1024;
+    size_t maxPlausibleSize;
+    if (qMulOverflow(size_t(nbytes - HeaderSize), MaxCompressionRatio, &maxPlausibleSize)
+        || qAddOverflow(maxPlausibleSize, Slack, &maxPlausibleSize)) {
+        maxPlausibleSize = MaxDecompressedSize;
+    }
+    expectedSize = CompressSizeHint_t(std::min(size_t(expectedSize), maxPlausibleSize));
+
     if constexpr (MaxDecompressedSize < std::numeric_limits<CompressSizeHint_t>::max()) {
         if (expectedSize > MaxDecompressedSize)
             return tooMuchData(ZLibOp::Decompression);
@@ -1693,7 +1715,9 @@ void QByteArray::truncate(qsizetype pos)
 
 void QByteArray::chop(qsizetype n)
 {
-    if (n > 0)
+    if (n > size())
+        resize(0);      // can't remove more than size() characters
+    else if (n > 0)
         resize(size() - n);
 }
 
@@ -2671,7 +2695,12 @@ QByteArray QByteArray::repeated(qsizetype times) const
         return QByteArray();
     }
 
-    const qsizetype resultSize = times * size();
+    const qsizetype resultSize = [&] {
+        auto r = times;
+        if (mul_overflow(r, size(), &r))
+            qBadAlloc();
+        return r;
+    }();
 
     QByteArray result;
     result.reserve(resultSize);
@@ -3330,6 +3359,9 @@ QDataStream &operator>>(QDataStream &in, QByteArray &ba)
     ba.clear();
 
     qint64 size = QDataStream::readQSizeType(in);
+    if (in.status() != QDataStream::Ok)
+        return in;
+
     qsizetype len = size;
     if (size != len || size < -1) {
         ba.clear();
@@ -3659,21 +3691,7 @@ QByteArrayView QtPrivate::trimmed(QByteArrayView view) noexcept
 
 QByteArray QByteArray::leftJustified(qsizetype width, char fill, bool truncate) const
 {
-    QByteArray result;
-    qsizetype len = size();
-    qsizetype padlen = width - len;
-    if (padlen > 0) {
-        result.resize(len+padlen);
-        if (len)
-            memcpy(result.d.data(), data(), len);
-        memset(result.d.data()+len, fill, padlen);
-    } else {
-        if (truncate)
-            result = left(width);
-        else
-            result = *this;
-    }
-    return result;
+    return QStringAlgorithms<QByteArray>::aligned(*this, width, fill, Qt::AlignLeft, truncate);
 }
 
 /*!
@@ -3696,21 +3714,7 @@ QByteArray QByteArray::leftJustified(qsizetype width, char fill, bool truncate) 
 
 QByteArray QByteArray::rightJustified(qsizetype width, char fill, bool truncate) const
 {
-    QByteArray result;
-    qsizetype len = size();
-    qsizetype padlen = width - len;
-    if (padlen > 0) {
-        result.resize(len+padlen);
-        if (len)
-            memcpy(result.d.data()+padlen, data(), len);
-        memset(result.d.data(), fill, padlen);
-    } else {
-        if (truncate)
-            result = left(width);
-        else
-            result = *this;
-    }
-    return result;
+    return QStringAlgorithms<QByteArray>::aligned(*this, width, fill, Qt::AlignRight, truncate);
 }
 
 auto QtPrivate::toSignedInteger(QByteArrayView data, int base) -> ParsedNumber<qlonglong>
@@ -4074,6 +4078,19 @@ auto QtPrivate::toFloat(QByteArrayView a) noexcept -> ParsedNumber<float>
     return {};
 }
 
+template <typename S>
+static S b64_to_encoded_size_saturated(S n)
+{
+    // calculate ⌈n / 3⌉ * 4, saturating when final result overflows
+    constexpr auto fail = (std::numeric_limits<S>::max)(); // causes allocations to fail
+    if (add_overflow(n, S{2}, &n))
+        return fail;
+    n /= 3;
+    if (mul_overflow(n, S{4}, &n))
+        return fail;
+    return n;
+}
+
 /*!
     \since 5.2
 
@@ -4097,7 +4114,7 @@ QByteArray QByteArray::toBase64(Base64Options options) const
 
     const qsizetype sz = size();
 
-    QByteArray tmp((sz + 2) / 3 * 4, Qt::Uninitialized);
+    QByteArray tmp(b64_to_encoded_size_saturated(sz), Qt::Uninitialized);
 
     qsizetype i = 0;
     char *out = tmp.data();
@@ -4555,11 +4572,19 @@ QByteArray::FromBase64Result QByteArray::fromBase64Encoding(QByteArray &&base64,
     return fromBase64Encoding(base64, options);
 }
 
+template <typename S>
+static S b64_to_decoded_size(S n)
+{
+    Q_ASSERT(n >= 0);
+    // Calculate n * 3 / 4 w/o overflow, as ¾ = 1 - ¼, taking rounding into account:
+    //   floor(3 * n /4) == n - ceil(n / 4) == n - (n / 4 + (n % 4 ? 1 : 0))
+    return n - (n / 4 + bool(n % 4));
+}
 
 QByteArray::FromBase64Result QByteArray::fromBase64Encoding(const QByteArray &base64, Base64Options options)
 {
     const auto base64Size = base64.size();
-    QByteArray result((base64Size * 3) / 4, Qt::Uninitialized);
+    QByteArray result(b64_to_decoded_size(base64Size), Qt::Uninitialized);
     const auto base64result = fromBase64_helper(base64.data(),
                                                 base64Size,
                                                 const_cast<char *>(result.constData()),
@@ -4654,7 +4679,20 @@ QByteArray QByteArray::toHex(char separator) const
     if (isEmpty())
         return QByteArray();
 
-    const qsizetype length = separator ? (size() * 3 - 1) : (size() * 2);
+    const auto length = [&] {
+        using S = QByteArray::size_type;
+        constexpr auto fail = (std::numeric_limits<S>::max)(); // will cause alloc failure
+        auto r = size();
+        if (separator) { // 3 * size() - 1
+            if (mul_overflow(r, S{3}, &r))
+                return fail;
+            return r - 1;
+        } else {         // 2 * size()
+            if (mul_overflow(r, S{2}, &r))
+                return fail;
+            return r;
+        }
+    }();
     QByteArray hex(length, Qt::Uninitialized);
     char *hexData = hex.data();
     const uchar *data = (const uchar *)this->data();
@@ -4857,7 +4895,10 @@ QByteArray QByteArray::toPercentEncoding(const QByteArray &exclude, const QByteA
         } else {
             if (!output) {
                 // detach now
-                result.resize(size() * 3); // worst case
+                size_type n = size();
+                if (mul_overflow(n, size_type{3}, &n)) // worst case: 3×
+                    n = (std::numeric_limits<size_type>::max)(); // will cause resize() to fail
+                result.resize(n);
                 output = result.data();
             }
             output[length++] = percent;

@@ -3,6 +3,9 @@
 
 #include <QTest>
 #include <QtGui/QFontDatabase>
+#include <QtGui/QPainterPath>
+#include <QtCore/QFile>
+#include <QtCore/QtEndian>
 
 #include <qrawfont.h>
 #include <private/qrawfont_p.h>
@@ -63,6 +66,8 @@ private slots:
     void multipleRawFontsFromData();
 
     void rawFontFromInvalidData();
+    void rawFontFromInvalidOs2Table();
+    void bareCffFont();
 
     void kernedAdvances();
 
@@ -980,6 +985,92 @@ void tst_QRawFont::rawFontFromInvalidData()
     font.loadFromData(invalidData, 10, QFont::PreferDefaultHinting);
 
     QVERIFY(!font.isValid());
+}
+
+void tst_QRawFont::rawFontFromInvalidOs2Table()
+{
+    // Take a valid font and poison the OS/2 entry in the sfnt table directory
+    // with out-of-bounds offsets. On Windows this reaches
+    // QWindowsFontDatabaseBase::EmbeddedFont::updateFromOS2Table(), which
+    // dereferences the table at the given offset. Loading must not crash,
+    // regardless of whether the platform accepts or rejects the font.
+    QFile file(testFontOs2V1);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray original = file.readAll();
+    file.close();
+    QVERIFY(original.size() > 12);
+
+    // sfnt header: quint32 scalerType, quint16 numTables, ... then numTables
+    // 16-byte directory entries (quint8 tag[4]; quint32 checkSum, offset, length)
+    // starting at byte 12. The offset field is at entry + 8.
+    const auto *base = reinterpret_cast<const uchar *>(original.constData());
+    const quint16 numTables = qFromBigEndian<quint16>(base + 4);
+    int os2OffsetField = -1;
+    for (int i = 0; i < numTables; ++i) {
+        const int entry = 12 + i * 16;
+        if (entry + 16 > original.size())
+            break;
+        if (memcmp(original.constData() + entry, "OS/2", 4) == 0) {
+            os2OffsetField = entry + 8;
+            break;
+        }
+    }
+    QVERIFY2(os2OffsetField >= 0, "test font has no OS/2 table");
+
+    const quint32 badOffsets[] = {
+        quint32(original.size()),         // start exactly at EOF
+        quint32(original.size()) + 100,   // past EOF
+        0x40000000u,                      // wildly out of bounds
+        0xfffffff0u                       // near UINT32_MAX (integer-overflow bait)
+    };
+
+    for (quint32 badOffset : badOffsets) {
+        QByteArray data = original;
+        qToBigEndian<quint32>(badOffset,
+                              reinterpret_cast<uchar *>(data.data()) + os2OffsetField);
+
+        QRawFont font;
+        font.loadFromData(data, 10, QFont::PreferDefaultHinting);
+        // Reaching here without crashing is the actual assertion.
+    }
+}
+
+void tst_QRawFont::bareCffFont()
+{
+    // A bare CFF font (not wrapped in an sfnt container) has no cmap or hhea
+    // table. Some engines cannot map any characters for it (e.g. CoreText),
+    // while others synthesize a character map from the glyph names (e.g.
+    // FreeType). Either way, using the font must not crash, and a character
+    // must either be unmapped (glyph 0) or map to an actual glyph.
+    const QString fileName = QFINDTESTDATA("testfont_bare.cff");
+    QVERIFY(!fileName.isEmpty());
+
+    QRawFont font(fileName, 20);
+    if (!font.isValid())
+        QSKIP("The platform cannot load bare CFF fonts.");
+
+    // All of these characters have outlines in the font
+    const QString string = QStringLiteral("(CFKAg");
+    const QList<quint32> glyphIndexes = font.glyphIndexesForString(string);
+    QCOMPARE(glyphIndexes.size(), string.size());
+
+    for (qsizetype i = 0; i < string.size(); ++i) {
+        const quint32 glyphIndex = glyphIndexes.at(i);
+        QCOMPARE(font.supportsCharacter(string.at(i)), glyphIndex != 0);
+        if (glyphIndex != 0) {
+            QVERIFY2(!font.boundingRect(glyphIndex).isEmpty(),
+                     qPrintable(QStringLiteral("Character %1 mapped to bogus glyph %2")
+                                .arg(string.at(i)).arg(glyphIndex)));
+        }
+    }
+
+    // Exercise the remaining glyph APIs with whatever was mapped
+    const QList<QPointF> advances = font.advancesForGlyphIndexes(glyphIndexes);
+    QCOMPARE(advances.size(), glyphIndexes.size());
+    for (quint32 glyphIndex : glyphIndexes) {
+        font.pathForGlyph(glyphIndex);
+        font.alphaMapForGlyph(glyphIndex, QRawFont::PixelAntialiasing);
+    }
 }
 
 #define FUZZY_LTEQ(X, Y) (X < Y || qFuzzyCompare(X, Y))

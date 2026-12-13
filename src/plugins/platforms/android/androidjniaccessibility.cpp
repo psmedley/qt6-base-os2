@@ -23,6 +23,8 @@
 #include <QtCore/qscopeguard.h>
 #include <QtCore/qvarlengtharray.h>
 
+#include <atomic>
+
 static const char m_qtTag[] = "Qt A11Y";
 
 QT_BEGIN_NAMESPACE
@@ -70,7 +72,9 @@ namespace QtAndroidAccessibility
     static int ACTION_COLLAPSE = 0;
     static int ACTION_EXPAND = 0;
 
-    static bool m_accessibilityActivated = false;
+    static std::atomic<bool> m_accessibilityActivated = false;
+
+    static QList<QAccessible::Id> m_modalInterfaces;
 
     // This object is needed to schedule the execution of the code that
     // deals with accessibility instances to the Qt main thread.
@@ -91,9 +95,9 @@ namespace QtAndroidAccessibility
     template <typename Func, typename Ret>
     void runInObjectContext(QObject *context, Func &&func, Ret *retVal)
     {
-        if (QAndroidPlatformWindow::surfacesCount() == 0) {
+        if (QGuiApplication::topLevelWindows().isEmpty()) {
             __android_log_print(ANDROID_LOG_WARN, m_qtTag,
-                "Could not run accessibility call in object context, no valid surface.");
+                "Could not run accessibility call in object context, no top-level windows.");
             return;
         }
 
@@ -122,15 +126,28 @@ namespace QtAndroidAccessibility
 
     static void setActive(JNIEnv */*env*/, jobject /*thiz*/, jboolean active)
     {
-        QMutexLocker lock(QtAndroid::platformInterfaceMutex());
-        QAndroidPlatformIntegration *platformIntegration = QtAndroid::androidPlatformIntegration();
         m_accessibilityActivated = active;
-        if (platformIntegration) {
-            platformIntegration->accessibility()->setActive(active);
-        } else {
+
+        if (!m_accessibilityContext) {
             __android_log_print(ANDROID_LOG_DEBUG, m_qtTag,
-                "Android platform integration is not ready, accessibility activation deferred.");
+                "Accessibility context is not ready, activation deferred.");
+            return;
         }
+
+        QMetaObject::invokeMethod(m_accessibilityContext, [active]() {
+            QMutexLocker lock(QtAndroid::platformInterfaceMutex());
+
+            if (!active)
+                m_modalInterfaces.clear();
+
+            auto *platformIntegration = QtAndroid::androidPlatformIntegration();
+            if (!platformIntegration) {
+                __android_log_print(ANDROID_LOG_DEBUG, m_qtTag,
+                    "Android platform integration is not ready, accessibility activation deferred.");
+                return;
+            }
+            platformIntegration->accessibility()->setActive(active);
+        }, Qt::QueuedConnection);
     }
 
     QAccessibleInterface *interfaceFromId(jint objectId)
@@ -155,12 +172,20 @@ namespace QtAndroidAccessibility
 
     void notifyObjectHide(uint accessibilityObjectId)
     {
+        m_modalInterfaces.removeAll(accessibilityObjectId);
+
         const auto parentObjectId = parentId_helper(accessibilityObjectId);
         QtAndroid::notifyObjectHide(accessibilityObjectId, parentObjectId);
     }
 
     void notifyObjectShow(uint accessibilityObjectId)
     {
+        QAccessibleInterface *iface = interfaceFromId(accessibilityObjectId);
+        if (iface && iface->isValid() && iface->state().modal
+            && !m_modalInterfaces.contains(accessibilityObjectId)) {
+            m_modalInterfaces << accessibilityObjectId;
+        }
+
         const auto parentObjectId = parentId_helper(accessibilityObjectId);
         QtAndroid::notifyObjectShow(parentObjectId);
     }
@@ -170,24 +195,26 @@ namespace QtAndroidAccessibility
         QtAndroid::notifyObjectFocus(accessibilityObjectId);
     }
 
-    static jstring jvalueForAccessibleObject(int objectId); // forward declaration
+    void notifyObjectDestroyed(uint accessibilityObjectId)
+    {
+        m_modalInterfaces.removeAll(accessibilityObjectId);
+        QtAndroid::notifyObjectDestroyed(accessibilityObjectId,
+                                         parentId_helper(accessibilityObjectId));
+    }
+
+    void notifyObjectCreated(uint accessibilityObjectId)
+    {
+        QtAndroid::notifyObjectCreated(parentId_helper(accessibilityObjectId));
+    }
 
     void notifyValueChanged(uint accessibilityObjectId)
     {
-        jstring value = jvalueForAccessibleObject(accessibilityObjectId);
-        QtAndroid::notifyValueChanged(accessibilityObjectId, value);
+        QtAndroid::notifyValueChanged(accessibilityObjectId);
     }
-
-    // Forward declaration
-    static QString descriptionForInterface(QAccessibleInterface *iface);
 
     void notifyDescriptionOrNameChanged(uint accessibilityObjectId)
     {
-        QAccessibleInterface *iface = interfaceFromId(accessibilityObjectId);
-        if (iface && iface->isValid()) {
-            const QString value = descriptionForInterface(iface);
-            QtAndroid::notifyDescriptionOrNameChanged(accessibilityObjectId, value);
-        }
+        QtAndroid::notifyDescriptionOrNameChanged(accessibilityObjectId);
     }
 
     void notifyScrolledEvent(uint accessiblityObjectId)
@@ -544,17 +571,6 @@ namespace QtAndroidAccessibility
         return valueStr;
     }
 
-    static jstring jvalueForAccessibleObject(int objectId)
-    {
-        QAccessibleInterface *iface = interfaceFromId(objectId);
-        const QString value = textFromValue(iface);
-        QJniEnvironment env;
-        jstring jstr = env->NewString((jchar*)value.constData(), (jsize)value.size());
-        if (env.checkAndClearExceptions())
-            __android_log_print(ANDROID_LOG_WARN, m_qtTag, "Failed to create jstring");
-        return jstr;
-    }
-
     static QString classNameForRole(QAccessible::Role role, QAccessible::State state) {
         switch (role) {
         case QAccessible::Role::Button:
@@ -757,6 +773,18 @@ namespace QtAndroidAccessibility
         return env->NewString((jchar*)tag.constData(), (jsize)tag.size());
     }
 
+    static bool childOfModalInterface(QAccessibleInterface *modalInterface,
+                                      QAccessibleInterface *iface)
+    {
+        if (!iface || !modalInterface)
+            return false;
+
+        if (iface == modalInterface)
+            return true;
+
+        return childOfModalInterface(modalInterface, iface->parent());
+    }
+
     struct NodeInfo
     {
         bool valid = false;
@@ -775,6 +803,7 @@ namespace QtAndroidAccessibility
         QVariant maxValue = 0;
         QVariant currentValue = 0;
         QVariant valueStepSize = 0;
+        bool blockedByModal = false;
     };
 
     static NodeInfo populateNode_helper(int objectId)
@@ -809,6 +838,10 @@ namespace QtAndroidAccessibility
                 info.maxValue = valueInterface->maximumValue();
                 info.currentValue = valueInterface->currentValue();
                 info.valueStepSize = valueInterface->minimumStepSize();
+            }
+            if (!m_modalInterfaces.isEmpty()
+                && !childOfModalInterface(interfaceFromId(m_modalInterfaces.last()), iface)) {
+                info.blockedByModal = true;
             }
         }
         return info;
@@ -870,8 +903,16 @@ namespace QtAndroidAccessibility
                 max = 100.0f;
             }
 
-            QJniObject rangeInfo("android/view/accessibility/AccessibilityNodeInfo$RangeInfo",
-                                 "(IFFF)V", rangeType, min, max, current);
+            QJniObject rangeInfo;
+            if (QtAndroidPrivate::androidSdkVersion() < 30) {
+                rangeInfo = QJniObject::callStaticObjectMethod(
+                        "android/view/accessibility/AccessibilityNodeInfo$RangeInfo", "obtain",
+                        "(IFFF)Landroid/view/accessibility/AccessibilityNodeInfo$RangeInfo;",
+                        rangeType, min, max, current);
+            } else {
+                rangeInfo = QJniObject("android/view/accessibility/AccessibilityNodeInfo$RangeInfo",
+                                       "(IFFF)V", rangeType, min, max, current);
+            }
 
             if (rangeInfo.isValid()) {
                 env->CallVoidMethod(node, m_setRangeInfoMethodID, rangeInfo.object());
@@ -890,7 +931,8 @@ namespace QtAndroidAccessibility
         env->CallVoidMethod(node, m_setFocusedMethodID, (bool)info.state.focused);
         if (m_setHeadingMethodID)
             env->CallVoidMethod(node, m_setHeadingMethodID, info.role == QAccessible::Heading);
-        env->CallVoidMethod(node, m_setVisibleToUserMethodID, !info.state.invisible);
+        env->CallVoidMethod(node, m_setVisibleToUserMethodID,
+                            !info.state.invisible && !info.blockedByModal);
         env->CallVoidMethod(node, m_setScrollableMethodID,
                             hasIncreaseAction || hasDecreaseAction || scrollableRole);
         env->CallVoidMethod(node, m_setClickableMethodID, hasClickableAction || info.role == QAccessible::Link);

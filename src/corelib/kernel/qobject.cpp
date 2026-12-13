@@ -197,7 +197,7 @@ QObjectPrivate::~QObjectPrivate()
 {
     auto thisThreadData = threadData.loadRelaxed();
     if (extraData && !extraData->runningTimers.isEmpty()) {
-        if (Q_LIKELY(thisThreadData->thread.loadAcquire() == QThread::currentThread())) {
+        if (thisThreadData->threadId.loadRelaxed() == QThread::currentThreadId()) {
             // unregister pending timers
             if (thisThreadData->hasEventDispatcher())
                 thisThreadData->eventDispatcher.loadRelaxed()->unregisterTimers(q_ptr);
@@ -1908,7 +1908,8 @@ int QObject::startTimer(int interval, Qt::TimerType timerType)
     A timer event will occur every \a interval until killTimer()
     is called. If \a interval is equal to \c{std::chrono::duration::zero()},
     then the timer event occurs once every time control returns to the event
-    loop, that is, there are no more native window system events to process.
+    loop. The ordering between these timer events and other sources of events
+    is unspecified.
 
     \include timers-common.qdocinc negative-intervals-not-allowed
 
@@ -2001,7 +2002,8 @@ void QObject::killTimer(int id)
 void QObject::killTimer(Qt::TimerId id)
 {
     Q_D(QObject);
-    if (Q_UNLIKELY(thread() != QThread::currentThread())) {
+    auto thisThreadData = d->threadData.loadRelaxed();
+    if (thisThreadData->threadId.loadRelaxed() != QThread::currentThreadId()) {
         qWarning("QObject::killTimer: Timers cannot be stopped from another thread");
         return;
     }
@@ -2017,7 +2019,6 @@ void QObject::killTimer(Qt::TimerId id)
             return;
         }
 
-        auto thisThreadData = d->threadData.loadRelaxed();
         if (thisThreadData->hasEventDispatcher())
             thisThreadData->eventDispatcher.loadRelaxed()->unregisterTimer(id);
 
@@ -3376,6 +3377,7 @@ QMetaObject::Connection QObject::connect(const QObject *sender, const QMetaMetho
 
     \endlist
 
+    \include includes/qobject.qdocinc disconnect-duplicates
     \include includes/qobject.qdocinc disconnect-mismatch
     \include includes/qobject.qdocinc disconnect-queued
 
@@ -3554,6 +3556,7 @@ bool QObject::disconnect(const QObject *sender, const char *signal,
 
     \endlist
 
+    \include includes/qobject.qdocinc disconnect-duplicates
     \include includes/qobject.qdocinc disconnect-mismatch
     \include includes/qobject.qdocinc disconnect-queued
 
@@ -3630,6 +3633,7 @@ bool QObject::disconnect(const QObject *sender, const QMetaMethod &signal,
 
     Disconnects \a signal from \a method of \a receiver.
 
+    \include includes/qobject.qdocinc disconnect-duplicates
     \include includes/qobject.qdocinc disconnect-mismatch
     \include includes/qobject.qdocinc disconnect-queued
 
@@ -3646,6 +3650,7 @@ bool QObject::disconnect(const QObject *sender, const QMetaMethod &signal,
     Disconnects all signals in this object from \a receiver's \a
     method.
 
+    \include includes/qobject.qdocinc disconnect-duplicates
     \include includes/qobject.qdocinc disconnect-mismatch
     \include includes/qobject.qdocinc disconnect-queued
 
@@ -5738,6 +5743,8 @@ bool QObject::disconnect(QMetaObject::Connection &connection)
     and all other slots are left alone. The \a method must be \nullptr
     if \a receiver is left out, so you cannot disconnect a
     specifically-named slot on all objects.
+
+    \include includes/qobject.qdocinc disconnect-duplicates
 
     \note It is not possible to use this overload to disconnect signals
     connected to functors or lambda expressions. That is because it is not

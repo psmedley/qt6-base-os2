@@ -3,8 +3,8 @@
 
 #include "qohosiconengine.h"
 
-#include <qohosplugincore.h>
 
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtGui/qfont.h>
 #include <QtGui/private/qfonticonengine_p.h>
 
@@ -12,6 +12,7 @@
 #include <QtCore/private/qnapi_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 
+#include <algorithm>
 #include <optional>
 
 QT_BEGIN_NAMESPACE
@@ -20,7 +21,7 @@ using namespace Qt::StringLiterals;
 
 namespace {
 
-std::optional<char32_t> tryGetOhosSymbolCodepoint(QtOhos::JsState &jsState, const char *ohosSymbolName)
+std::optional<char32_t> tryGetOhosSymbolCodepoint(QOhosJsState &jsState, const char *ohosSymbolName)
 {
     try {
         return jsState.eval<QNapi::Number>(
@@ -48,10 +49,14 @@ const QHash<QString, char32_t> &getThemeIconCodepoints()
         {"drive-harddisk"_L1, "externaldrive"},
         {"folder"_L1, "folder"},
         {"text-x-generic"_L1, "doc"},
+        {"go-down"_L1, "chevron_down"},
+        {"go-up"_L1, "chevron_up"},
+        {"go-previous"_L1, "chevron_left"},
+        {"go-next"_L1, "chevron_right"},
     };
 
-    static const QHash<QString, char32_t> codepoints = QtOhos::evalInJsThread(
-        [](QtOhos::JsState &jsState) {
+    static const QHash<QString, char32_t> codepoints = QOhosJsThreadGateway::eval(
+        [](QOhosJsState &jsState) {
             QHash<QString, char32_t> codepoints;
             for (const auto &entry : themeIconToOhosSymbolMapping) {
                 const auto optCodepoint = tryGetOhosSymbolCodepoint(jsState, entry.ohosSymbolName);
@@ -91,6 +96,7 @@ public:
 
     QIconEngine *clone() const override;
     QString key() const override;
+    QSize actualSize(const QSize &size, QIcon::Mode mode, QIcon::State state) override;
 
 protected:
     QString string() const override;
@@ -115,6 +121,15 @@ QIconEngine *QOhosIconEngine::clone() const
 QString QOhosIconEngine::key() const
 {
     return "QOhosIconEngine"_L1;
+}
+
+QSize QOhosIconEngine::actualSize(const QSize &size, QIcon::Mode mode, QIcon::State state)
+{
+    if (isNull())
+        return QFontIconEngine::actualSize(size, mode, state);
+
+    const int squareSide = std::min(size.width(), size.height());
+    return QSize(squareSide, squareSide);
 }
 
 QString QOhosIconEngine::string() const

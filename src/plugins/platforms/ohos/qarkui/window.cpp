@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <qarkui/qarkuiutils.h>
+#include <qohosplugincore.h>
 #include <qohosutils.h>
 #include <window_manager/oh_window.h>
 #include <window_manager/oh_window_comm.h>
@@ -32,7 +33,7 @@ std::optional<WindowProperties> tryGetWindowProperties(JsWindowId jsWindowId)
         &windowProperties);
 
     if (errorCode != ::OK)
-        return {};
+        return std::nullopt;
 
     return WindowProperties {
         .windowRect = makeQRectFromWindowManagerRect(windowProperties.windowRect),

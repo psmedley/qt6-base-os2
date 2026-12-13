@@ -70,8 +70,15 @@ QFixed QWindowsFontEngine::lineThickness() const
 static OUTLINETEXTMETRIC *getOutlineTextMetric(HDC hdc)
 {
     const auto size = GetOutlineTextMetrics(hdc, 0, nullptr);
+    if (size == 0)
+        return nullptr;
     auto otm = reinterpret_cast<OUTLINETEXTMETRIC *>(malloc(size));
-    GetOutlineTextMetrics(hdc, size, otm);
+    if (otm == nullptr)
+        return nullptr;
+    if (GetOutlineTextMetrics(hdc, size, otm) == 0) {
+        free(otm);
+        return nullptr;
+    }
     return otm;
 }
 
@@ -116,8 +123,8 @@ void QWindowsFontEngine::getCMap()
     symbol = symb;
     designToDevice = 1;
     _faceId.index = 0;
-    if (cmap) {
-        OUTLINETEXTMETRIC *otm = getOutlineTextMetric(hdc);
+    OUTLINETEXTMETRIC *otm = cmap != nullptr ? getOutlineTextMetric(hdc) : nullptr;
+    if (otm != nullptr) {
         unitsPerEm = int(otm->otmEMSquare);
         const QFixed unitsPerEmF(unitsPerEm);
         designToDevice = unitsPerEmF / QFixed::fromReal(fontDef.pixelSize);
@@ -294,9 +301,12 @@ void QWindowsFontEngine::recalcAdvances(QGlyphLayout *glyphs, QFontEngine::Shape
 {
     HGDIOBJ oldFont = 0;
     HDC hdc = m_fontEngineData->hdc;
+    // Sanity check: For TrueType fonts, the glyphs are glyph indexes, which are 16-bit. For other
+    // fonts, they are Unicode code points. Clamp to avoid overflow when growing the caches below.
+    const uint maxGlyph = ttf ? 0xffff : uint(QChar::LastValidCodePoint);
     if (ttf && (flags & DesignMetrics)) {
         for(int i = 0; i < glyphs->numGlyphs; i++) {
-            unsigned int glyph = glyphs->glyphs[i];
+            unsigned int glyph = qMin(glyphs->glyphs[i], maxGlyph);
             if (int(glyph) >= designAdvancesSize) {
                 const int newSize = int(glyph + 256) >> 8 << 8;
                 designAdvances = reinterpret_cast<QFixed *>(realloc(designAdvances, size_t(newSize) * sizeof(QFixed)));
@@ -319,7 +329,7 @@ void QWindowsFontEngine::recalcAdvances(QGlyphLayout *glyphs, QFontEngine::Shape
             DeleteObject(SelectObject(hdc, oldFont));
     } else {
         for(int i = 0; i < glyphs->numGlyphs; i++) {
-            unsigned int glyph = glyphs->glyphs[i];
+            unsigned int glyph = qMin(glyphs->glyphs[i], maxGlyph);
 
             if (glyph >= widthCacheSize) {
                 const uint newSize = (glyph + 256) >> 8 << 8;
@@ -816,16 +826,17 @@ int QWindowsFontEngine::synthesized() const
             HDC hdc = m_fontEngineData->hdc;
             SelectObject(hdc, hfont);
             uchar data[4];
-            GetFontData(hdc, HEAD, 44, &data, 4);
-            USHORT macStyle = qt_getUShort(data);
-            if (tm.tmItalic && !(macStyle & 2))
-                synthesized_flags = SynthesizedItalic;
+            if (GetFontData(hdc, HEAD, 44, &data, 4) != GDI_ERROR) {
+                USHORT macStyle = qt_getUShort(data);
+                if (tm.tmItalic && !(macStyle & 2))
+                    synthesized_flags = SynthesizedItalic;
+                if (tm.tmWeight >= 500 && tm.tmWeight < 750 && !(macStyle & 1))
+                    synthesized_flags |= SynthesizedBold;
+                //qDebug() << "font is" << _name <<
+                //    "it=" << (macStyle & 2) << fontDef.style << "flags=" << synthesized_flags;
+            }
             if (fontDef.stretch != 100 && ttf)
                 synthesized_flags |= SynthesizedStretch;
-            if (tm.tmWeight >= 500 && tm.tmWeight < 750 && !(macStyle & 1))
-                synthesized_flags |= SynthesizedBold;
-            //qDebug() << "font is" << _name <<
-            //    "it=" << (macStyle & 2) << fontDef.style << "flags=" << synthesized_flags;
         }
     }
     return synthesized_flags;
@@ -844,6 +855,10 @@ QFontEngine::Properties QWindowsFontEngine::properties() const
     HDC hdc = m_fontEngineData->hdc;
     HGDIOBJ oldfont = SelectObject(hdc, hf);
     OUTLINETEXTMETRIC *otm = getOutlineTextMetric(hdc);
+    if (otm == nullptr) {
+        DeleteObject(SelectObject(hdc, oldfont));
+        return QFontEngine::properties();
+    }
     Properties p;
     p.emSquare = unitsPerEm;
     p.italicAngle = otm->otmItalicAngle;
@@ -889,8 +904,7 @@ bool QWindowsFontEngine::getSfntTableData(uint tag, uchar *buffer, uint *length)
     SelectObject(hdc, hfont);
     DWORD t = qbswap<quint32>(tag);
     *length = GetFontData(hdc, t, 0, buffer, *length);
-    Q_ASSERT(*length == GDI_ERROR || int(*length) > 0);
-    return *length != GDI_ERROR;
+    return *length != GDI_ERROR && *length > 0;
 }
 
 #if !defined(CLEARTYPE_QUALITY)

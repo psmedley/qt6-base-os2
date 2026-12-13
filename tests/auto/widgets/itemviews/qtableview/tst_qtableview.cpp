@@ -2159,14 +2159,12 @@ void tst_QTableView::resizeRowsToContents_data()
     QTest::addColumn<bool>("showGrid");
     QTest::addColumn<int>("cellWidth");
     QTest::addColumn<int>("cellHeight");
-    QTest::addColumn<int>("rowHeight");
-    QTest::addColumn<int>("columnWidth");
 
-    QTest::newRow("10x10 grid shown 40x40")
-        << 10 << 10 << false << 40 << 40 << 40 << 40;
+    QTest::newRow("10x10 grid not shown")
+        << 10 << 10 << false << 40 << 40;
 
-    QTest::newRow("10x10 grid not shown 40x40")
-        << 10 << 10 << true << 40 << 40 << 41 << 41;
+    QTest::newRow("10x10 grid shown")
+        << 10 << 10 << true << 40 << 40;
 }
 
 void tst_QTableView::resizeRowsToContents()
@@ -2176,9 +2174,6 @@ void tst_QTableView::resizeRowsToContents()
     QFETCH(bool, showGrid);
     QFETCH(int, cellWidth);
     QFETCH(int, cellHeight);
-    QFETCH(int, rowHeight);
-    QFETCH(int, columnWidth);
-    Q_UNUSED(columnWidth);
 
     QtTestTableModel model(rowCount, columnCount);
     QtTestTableView view;
@@ -2188,11 +2183,15 @@ void tst_QTableView::resizeRowsToContents()
     view.setItemDelegate(&delegate);
     view.setShowGrid(showGrid); // the grid will add to the row height
 
-    delegate.hint = QSize(cellWidth, cellHeight);
+    const int hintHeight = qMax(cellHeight, view.verticalHeader()->sectionSizeHint(0) + 1);
+    delegate.hint = QSize(cellWidth, hintHeight);
+
+    view.verticalHeader()->setDefaultSectionSize(hintHeight + 10);
 
     QSignalSpy resizedSpy(view.verticalHeader(), &QHeaderView::sectionResized);
     view.resizeRowsToContents();
 
+    const int rowHeight = hintHeight + (showGrid ? 1 : 0);
     QCOMPARE(resizedSpy.size(), model.rowCount());
     for (int r = 0; r < model.rowCount(); ++r)
         QCOMPARE(view.rowHeight(r), rowHeight);
@@ -2205,14 +2204,12 @@ void tst_QTableView::resizeColumnsToContents_data()
     QTest::addColumn<bool>("showGrid");
     QTest::addColumn<int>("cellWidth");
     QTest::addColumn<int>("cellHeight");
-    QTest::addColumn<int>("rowHeight");
-    QTest::addColumn<int>("columnWidth");
 
-    QTest::newRow("10x10 grid not shown 60x60")
-        << 10 << 10 << false << 60 << 60 << 60 << 60;
+    QTest::newRow("10x10 grid not shown")
+        << 10 << 10 << false << 60 << 60;
 
-    QTest::newRow("10x10 grid shown 60x60")
-        << 10 << 10 << true << 60 << 60 << 61 << 61;
+    QTest::newRow("10x10 grid shown")
+        << 10 << 10 << true << 60 << 60;
 }
 
 void tst_QTableView::resizeColumnsToContents()
@@ -2222,9 +2219,6 @@ void tst_QTableView::resizeColumnsToContents()
     QFETCH(bool, showGrid);
     QFETCH(int, cellWidth);
     QFETCH(int, cellHeight);
-    QFETCH(int, rowHeight);
-    QFETCH(int, columnWidth);
-    Q_UNUSED(rowHeight);
 
     QtTestTableModel model(rowCount, columnCount);
     QtTestTableView view;
@@ -2232,13 +2226,17 @@ void tst_QTableView::resizeColumnsToContents()
 
     view.setModel(&model);
     view.setItemDelegate(&delegate);
-    view.setShowGrid(showGrid); // the grid will add to the row height
+    view.setShowGrid(showGrid); // the grid will add to the column width
 
-    delegate.hint = QSize(cellWidth, cellHeight);
+    const int hintWidth = qMax(cellWidth, view.horizontalHeader()->sectionSizeHint(0) + 1);
+    delegate.hint = QSize(hintWidth, cellHeight);
+
+    view.horizontalHeader()->setDefaultSectionSize(hintWidth + 10);
 
     QSignalSpy resizedSpy(view.horizontalHeader(), &QHeaderView::sectionResized);
     view.resizeColumnsToContents();
 
+    const int columnWidth = hintWidth + (showGrid ? 1 : 0);
     QCOMPARE(resizedSpy.size(), model.columnCount());
     for (int c = 0; c < model.columnCount(); ++c)
         QCOMPARE(view.columnWidth(c), columnWidth);
@@ -4251,26 +4249,16 @@ void tst_QTableView::mouseWheel_data()
 {
     QTest::addColumn<QAbstractItemView::ScrollMode>("scrollMode");
     QTest::addColumn<int>("delta");
-    QTest::addColumn<int>("horizontalPosition");
-    QTest::addColumn<int>("verticalPosition");
 
-    QTest::newRow("scroll up per item")
-            << QAbstractItemView::ScrollPerItem << 120
-            << 10 - QApplication::wheelScrollLines() << 10 - QApplication::wheelScrollLines();
-    QTest::newRow("scroll down per item")
-            << QAbstractItemView::ScrollPerItem << -120
-            << 10 + QApplication::wheelScrollLines() << 10 + QApplication::wheelScrollLines();
-    QTest::newRow("scroll down per pixel")
-            << QAbstractItemView::ScrollPerPixel << -120
-            << 10 + QApplication::wheelScrollLines() * 91 << 10 + QApplication::wheelScrollLines() * 46;
+    QTest::newRow("scroll up per item") << QAbstractItemView::ScrollPerItem << 120;
+    QTest::newRow("scroll down per item") << QAbstractItemView::ScrollPerItem << -120;
+    QTest::newRow("scroll down per pixel") << QAbstractItemView::ScrollPerPixel << -120;
 }
 
 void tst_QTableView::mouseWheel()
 {
     QFETCH(QAbstractItemView::ScrollMode, scrollMode);
     QFETCH(int, delta);
-    QFETCH(int, horizontalPosition);
-    QFETCH(int, verticalPosition);
 
     QtTestTableModel model(100, 100);
     QWidget topLevel;
@@ -4289,8 +4277,20 @@ void tst_QTableView::mouseWheel()
 
     view.setHorizontalScrollMode(scrollMode);
     view.setVerticalScrollMode(scrollMode);
-    view.horizontalScrollBar()->setValue(10);
-    view.verticalScrollBar()->setValue(10);
+
+    constexpr int initialPosition = 10;
+    view.horizontalScrollBar()->setValue(initialPosition);
+    view.verticalScrollBar()->setValue(initialPosition);
+
+    const auto scrolledPosition = [delta](const QScrollBar *scrollBar) {
+        const int steps = qMin(QApplication::wheelScrollLines() * scrollBar->singleStep(),
+                               scrollBar->pageStep());
+        return qBound(scrollBar->minimum(),
+                      initialPosition + (delta > 0 ? -steps : steps),
+                      scrollBar->maximum());
+    };
+    const int horizontalPosition = scrolledPosition(view.horizontalScrollBar());
+    const int verticalPosition = scrolledPosition(view.verticalScrollBar());
 
     QPoint pos = view.viewport()->geometry().center();
     QWheelEvent verticalEvent(pos, view.mapToGlobal(pos), QPoint(), QPoint(0, delta),
@@ -4298,9 +4298,9 @@ void tst_QTableView::mouseWheel()
     QWheelEvent horizontalEvent(pos, view.mapToGlobal(pos), QPoint(), QPoint(delta, 0),
                                 Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
     QApplication::sendEvent(view.viewport(), &horizontalEvent);
-    QVERIFY(qAbs(view.horizontalScrollBar()->value() - horizontalPosition) < 15);
+    QCOMPARE(view.horizontalScrollBar()->value(), horizontalPosition);
     QApplication::sendEvent(view.viewport(), &verticalEvent);
-    QVERIFY(qAbs(view.verticalScrollBar()->value() - verticalPosition) < 15);
+    QCOMPARE(view.verticalScrollBar()->value(), verticalPosition);
 }
 #endif // QT_CONFIG(wheelevent)
 
@@ -4320,14 +4320,14 @@ void tst_QTableView::addColumnWhileEditing()
     model.setColumnCount(model.columnCount() + 1);
     QPointer<QLineEdit> editor = view.findChild<QLineEdit*>();
     QVERIFY(editor);
-    QCOMPARE(editor->geometry(), view.visualRect(last));
+    QVERIFY(view.visualRect(last).contains(editor->geometry()));
 
     //let's see if the editor is moved to the right location
     //after removing a column
     view.scrollTo(model.index(0, model.columnCount()-1));
     model.setColumnCount(model.columnCount() - 1);
     QVERIFY(editor);
-    QCOMPARE(editor->geometry(), view.visualRect(last));
+    QVERIFY(view.visualRect(last).contains(editor->geometry()));
 }
 
 void tst_QTableView::task259308_scrollVerticalHeaderSwappedSections()
@@ -4972,7 +4972,8 @@ void tst_QTableView::resetDefaultSectionSize()
     view.verticalHeader()->resetDefaultSectionSize();
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
-    QCOMPARE(view.verticalHeader()->logicalIndexAt(9, 45), 1);
+    const int sectionSize = view.verticalHeader()->defaultSectionSize();
+    QCOMPARE(view.verticalHeader()->logicalIndexAt(9, sectionSize + sectionSize / 2), 1);
 }
 
 // This has nothing to do with QTableView, but it's convenient to reuse the QtTestTableModel

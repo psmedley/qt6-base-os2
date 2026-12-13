@@ -20,6 +20,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <charconv>
 #include <cstring>
 #include <sstream>
 #include <filesystem>
@@ -92,31 +93,43 @@ std::string asciiToUpper(std::string s)
     return s;
 }
 
-bool parseVersion(const std::string &version, int &major, int &minor)
+struct VersionParseResult
 {
-    const size_t separatorPos = version.find('.');
-    if (separatorPos == std::string::npos || separatorPos == (version.size() - 1)
-        || separatorPos == 0)
-        return false;
+    std::array<int, 3> parts = {};
+    size_t count = 0;
+    std::string error;
 
-    try {
-        size_t pos = 0;
-        major = std::stoi(version.substr(0, separatorPos), &pos);
-        if (pos != separatorPos)
-            return false;
+    bool ok() const { return error.empty(); }
+};
 
-        const size_t nextPart = separatorPos + 1;
-        pos = 0;
-        minor = std::stoi(version.substr(nextPart), &pos);
-        if (pos != (version.size() - nextPart))
-            return false;
-    } catch (const std::invalid_argument &) {
-        return false;
-    } catch (const std::out_of_range &) {
-        return false;
+// Parses "<major>.<minor>" or "<major>.<minor>.<patch>", ignoring surrounding whitespace.
+// Unused parts are left as 0.
+VersionParseResult parseVersion(const std::string &version)
+{
+    static const std::regex VersionPartsRegex("\\s*(\\d+)\\.(\\d+)(?:\\.(\\d+))?\\s*");
+
+    VersionParseResult result;
+    std::smatch match;
+    if (!std::regex_match(version, match, VersionPartsRegex)) {
+        result.error = "expected 2 or 3 dot-separated integer parts";
+        return result;
     }
 
-    return true;
+    for (size_t i = 1; i < match.size(); ++i) {
+        if (!match[i].matched)
+            // Skip over 'patch' match for a 2-part version.
+            continue;
+        const std::string part = match[i].str();
+        int value = 0;
+        const auto [_, errorCode] = std::from_chars(part.data(), part.data() + part.size(), value);
+        if (errorCode != std::errc{}) {
+            result.error = "failed to convert version part '" + part + "' to an integer";
+            result.count = 0;
+            return result;
+        }
+        result.parts[result.count++] = value;
+    }
+    return result;
 }
 
 class DummyOutputStream : public std::ostream
@@ -200,6 +213,11 @@ public:
 
     const std::string &moduleName() const { return m_moduleName; }
 
+    const std::string &moduleVersion() const { return m_moduleVersion; }
+    int moduleVersionMajor() const { return m_moduleVersionMajor; }
+    int moduleVersionMinor() const { return m_moduleVersionMinor; }
+    int moduleVersionPatch() const { return m_moduleVersionPatch; }
+
     const std::string &sourceDir() const { return m_sourceDir; }
 
     const std::string &binaryDir() const { return m_binaryDir; }
@@ -268,6 +286,7 @@ public:
                      " -includeDir <dir> -privateIncludeDir <dir> -qpaIncludeDir <dir> -rhiIncludeDir <dir> -ssgIncludeDir <dir>"
                      " -spiIncludeDir <dir>"
                      " -stagingDir <dir> <-headers <header list>|-all> [-debug]"
+                     " [-moduleVersion <version>]" // TODO: Make it required in Qt 6.13
                      " [-versionScript <path>] [-qpaHeadersFilter <regex>] [-rhiHeadersFilter <regex>]"
                      " [-spiHeadersFilter <regex>]"
                      " [-knownModules <module1> <module2>... <moduleN>]"
@@ -323,6 +342,8 @@ public:
                      "  -publicNamespaceFilter          Symbols that are in the specified\n"
                      "                                  namespace.\n"
                      "                                  are treated as public symbols.\n"
+                     "  -moduleVersion                  Specify the module's version.\n"
+                     "                                  Defaults to the Qt version.\n"
                      "  -versionScript                  Generate linker version script by\n"
                      "                                  provided path.\n"
                      "  -debug                          Enable debug output.\n"
@@ -382,6 +403,7 @@ private:
             { "-versionScript", { &m_versionScriptFile, true } },
             { "-publicNamespaceFilter", { &publicNamespaceFilter, true } },
             { "-moduleMapFile", { &m_moduleMapFile, true } },
+            { "-moduleVersion", { &m_moduleVersion, true } },
         };
 
         const std::unordered_map<std::string, CommandLineOption<std::set<std::string>>>
@@ -519,6 +541,34 @@ private:
             return false;
         }
 
+        if (m_moduleVersion.empty()) {
+            // TODO: Make the argument required in Qt 6.13. For now default to the Qt version.
+            m_moduleVersion = QT_VERSION_STR;
+        }
+
+        const utils::VersionParseResult version = utils::parseVersion(m_moduleVersion);
+        if (!version.ok()) {
+            std::cerr << "Failed to parse module version '" << m_moduleVersion << "': "
+                      << version.error
+                      << ". The version is expected to be in the format "
+                         "<major>.<minor>[.<patch>]." << std::endl;
+            return false;
+        }
+
+        for (size_t i = 0; i < version.count; ++i) {
+            if (version.parts[i] > 255) {
+                std::cerr << "Module version part '" << version.parts[i]
+                          << "' can not be encoded into a 2 digit hexidecimal number which "
+                          << "is embbedded into the module version file. Operating on the value "
+                          << "using macros like QT_VERSION_CHECK will not work correctly."
+                          << std::endl;
+            }
+        }
+
+        m_moduleVersionMajor = version.parts[0];
+        m_moduleVersionMinor = version.parts[1];
+        m_moduleVersionPatch = version.parts[2];
+
         for (const auto &argument : listArgumentMap)
             argument.second.value->erase("");
 
@@ -547,6 +597,10 @@ private:
     }
 
     std::string m_moduleName;
+    std::string m_moduleVersion;
+    int m_moduleVersionMajor;
+    int m_moduleVersionMinor;
+    int m_moduleVersionPatch;
     std::string m_sourceDir;
     std::string m_binaryDir;
     std::string m_includeDir;
@@ -838,7 +892,7 @@ public:
             if (m_commandLineArgs->isFramework()) {
                 for (const auto &header : m_publicHeaders) {
                     if (!generateForwardingHeader(m_commandLineArgs->stagingDir() + '/' + header,
-                                                  header, /*useIncludeNext=*/true)) {
+                                                  header, /*frameworkForwarder=*/true)) {
                         error = SyncFailed;
                     }
                 }
@@ -927,6 +981,30 @@ public:
             m_currentFileType |= ExportHeader;
     }
 
+    [[nodiscard]] std::string currentFileOutputDir() const
+    {
+        if (m_currentFileType & QpaHeader)
+            return m_commandLineArgs->qpaIncludeDir();
+        if (m_currentFileType & RhiHeader)
+            return m_commandLineArgs->rhiIncludeDir();
+        if (m_currentFileType & SsgHeader)
+            return m_commandLineArgs->ssgIncludeDir();
+        if (m_currentFileType & SpiHeader)
+            return m_commandLineArgs->spiIncludeDir();
+        if (m_currentFileType & PrivateHeader)
+            return m_commandLineArgs->privateIncludeDir();
+        return m_commandLineArgs->includeDir();
+    }
+
+    [[nodiscard]] std::string currentFileIncludePath() const
+    {
+        std::string includePath = m_commandLineArgs->moduleName() + '/';
+        const std::string outputDir = currentFileOutputDir();
+        if (outputDir != m_commandLineArgs->includeDir())
+            includePath += std::filesystem::path(outputDir).filename().generic_string() + '/';
+        return includePath + m_currentFilename;
+    }
+
     [[nodiscard]] bool processHeader(const std::filesystem::path &headerFile)
     {
         // This regex filters any paths that contain the '3rdparty' directory.
@@ -993,18 +1071,7 @@ public:
 
         // Chose the directory where to generate the header aliases or to copy header file if
         // the '-copy' argument is passed.
-        std::string outputDir = m_commandLineArgs->includeDir();
-        if (isQpa)
-            outputDir = m_commandLineArgs->qpaIncludeDir();
-        else if (isRhi)
-            outputDir = m_commandLineArgs->rhiIncludeDir();
-        else if (isSsg)
-            outputDir = m_commandLineArgs->ssgIncludeDir();
-        else if (isSpi)
-            outputDir = m_commandLineArgs->spiIncludeDir();
-        else if (isPrivate)
-            outputDir = m_commandLineArgs->privateIncludeDir();
-
+        const std::string outputDir = currentFileOutputDir();
         if (!utils::createDirectories(outputDir, "Unable to create output directory"))
             return false;
 
@@ -1429,8 +1496,7 @@ public:
                 } else if (std::regex_match(buffer, NoMasterIncludePragmaRegex)) {
                     result.masterInclude = false;
                 } else if (std::regex_match(buffer, match, DeprecatesPragmaRegex)) {
-                    m_deprecatedHeaders[match[1].str()] =
-                            m_commandLineArgs->moduleName() + '/' + m_currentFilename;
+                    m_deprecatedHeaders[match[1].str()] = currentFileIncludePath();
                 } else if (std::regex_match(buffer, OnceRegex)) {
                     if (!(skipChecks & PragmaOnceChecks)) {
                         faults |= PragmaOnceChecks;
@@ -1607,6 +1673,13 @@ public:
         return std::regex_match(headerFile, m_commandLineArgs->privateHeadersRegex());
     }
 
+    [[nodiscard]] bool isHeaderPublic(const std::string &headerFileName)
+    {
+        return !isHeaderPrivate(headerFileName) && !isHeaderQpa(headerFileName)
+                && !isHeaderRhi(headerFileName) && !isHeaderSsg(headerFileName)
+                && !isHeaderSpi(headerFileName);
+    }
+
     [[nodiscard]] bool isHeaderPCH(const std::string &headerFilename)
     {
         static const std::string pchSuffix("_pch.h");
@@ -1647,7 +1720,7 @@ public:
 
     [[nodiscard]] bool generateForwardingHeader(const std::string &outputFilePath,
                                                 const std::string &aliasedFilePath,
-                                                bool useIncludeNext = false);
+                                                bool frameworkForwarder = false);
 
     [[nodiscard]] bool generateAliasedHeaderFileIfTimestampChanged(
             const std::string &outputFilePath, const std::string &aliasedFilePath,
@@ -1692,14 +1765,22 @@ public:
     [[nodiscard]] bool generateVersionHeader(const std::string &outputFile)
     {
         std::string moduleNameUpper = utils::asciiToUpper( m_commandLineArgs->moduleName());
+        std::string moduleVersion = m_commandLineArgs->moduleVersion();
+        int majorVersion = m_commandLineArgs->moduleVersionMajor();
+        int minorVersion = m_commandLineArgs->moduleVersionMinor();
+        int patchVersion = m_commandLineArgs->moduleVersionPatch();
 
         std::stringstream buffer;
         buffer << "/* This file was generated by syncqt. */\n"
                << "#ifndef QT_" << moduleNameUpper << "_VERSION_H\n"
                << "#define QT_" << moduleNameUpper << "_VERSION_H\n\n"
-               << "#define " << moduleNameUpper << "_VERSION_STR \"" << QT_VERSION_STR << "\"\n\n"
+               << "#define " << moduleNameUpper << "_VERSION_STR \"" << moduleVersion << "\"\n\n"
                << "#define " << moduleNameUpper << "_VERSION "
-               << "0x0" << QT_VERSION_MAJOR << "0" << QT_VERSION_MINOR << "0" << QT_VERSION_PATCH
+               << "0x"
+               << std::hex << std::setfill('0')
+               << std::setw(2) << majorVersion
+               << std::setw(2) << minorVersion
+               << std::setw(2) << patchVersion
                << "\n\n"
                << "#endif // QT_" << moduleNameUpper << "_VERSION_H\n";
 
@@ -1721,9 +1802,8 @@ public:
             if (separatorPos != std::string::npos) {
                 std::string version = descriptor.substr(separatorPos + 1);
                 versionDisclaimer = " and will be removed in Qt " + version;
-                int minor = 0;
-                int major = 0;
-                if (!utils::parseVersion(version, major, minor)) {
+                const utils::VersionParseResult parsed = utils::parseVersion(version);
+                if (!parsed.ok() || parsed.count != 2) {
                     std::cerr << ErrorMessagePreamble
                               << "Invalid version format specified for the deprecated header file "
                               << headerPath << ": '" << version
@@ -1731,6 +1811,8 @@ public:
                     result = false;
                     continue;
                 }
+                const int major = parsed.parts[0];
+                const int minor = parsed.parts[1];
 
                 if (QT_VERSION_MAJOR > major
                     || (QT_VERSION_MAJOR == major && QT_VERSION_MINOR >= minor)) {
@@ -1749,6 +1831,13 @@ public:
             const std::string moduleName = moduleSeparatorPos != std::string::npos
                     ? headerPath.substr(0, moduleSeparatorPos)
                     : m_commandLineArgs->moduleName();
+
+            if (!isHeaderPublic(headerName)) {
+                std::cerr << ErrorMessagePreamble << "Unable to deprecate " << headerPath
+                          << ": only public header files can be deprecated.\n";
+                result = false;
+                continue;
+            }
 
             bool isCrossModuleDeprecation = moduleName != m_commandLineArgs->moduleName();
 
@@ -1865,16 +1954,9 @@ bool SyncScanner::updateOrCopy(const std::filesystem::path &src,
 
 // The function generates a forwarding header at outputFilePath that includes aliasedFilePath
 // from the current module (that is, <Module/aliasedFilePath>).
-//
-// With useIncludeNext the forwarder uses #include_next instead of a plain #include. This is
-// needed when the forwarder itself is found under the same spelling as it forwards to,
-// as is the case for the lowercase framework forwarders that re-expose a framework's own
-// headers via a plain include path: a plain #include would resolve back to the forwarder
-// itself and recurse, whereas #include_next continues the include search past the forwarder
-// into the framework.
 bool SyncScanner::generateForwardingHeader(const std::string &outputFilePath,
                                            const std::string &aliasedFilePath,
-                                           bool useIncludeNext)
+                                           bool frameworkForwarder)
 {
     if (m_commandLineArgs->showOnly())
         return true;
@@ -1885,15 +1967,27 @@ bool SyncScanner::generateForwardingHeader(const std::string &outputFilePath,
         return false;
     }
 
-    std::string buffer;
-    if (useIncludeNext)
-        buffer += "#include_next <";
-    else
-        buffer += "#include <";
+    const std::string include = "<"
+        + m_commandLineArgs->moduleName() + "/" + aliasedFilePath
+        + ">";
 
-    buffer += m_commandLineArgs->moduleName() + "/";
-    buffer += aliasedFilePath;
-    buffer += "> // IWYU pragma: export\n";
+    std::string buffer;
+    if (frameworkForwarder) {
+        // We're forwarding from include/QtFoo/qfoo.h into the framework,
+        // based on someone including <qfoo.h>. But we can't guarantee that
+        // the framework path comes after the forwarding-path in the build
+        // flags, nor its relation to a possible naked Qt include/ path in
+        // the build flags. So we play it safe, and try to first include the
+        // framework header via the remaining include paths, and otherwise
+        // restart the header lookup from the start of the include paths.
+        buffer += "#if __has_include_next(" + include + ")\n";
+        buffer += "#  include_next " + include + " // IWYU pragma: export\n";
+        buffer += "#else\n";
+        buffer += "#  include " + include + " // IWYU pragma: export\n";
+        buffer += "#endif\n";
+    } else {
+        buffer += "#include " + include + " // IWYU pragma: export\n";
+    }
 
     return writeIfDifferent(outputFilePath, buffer);
 }

@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #ifndef QT_NO_EXCEPTIONS
 #include <stdexcept>
@@ -48,6 +49,25 @@ using QOhosConsumer = std::function<void(Ts...)>;
 
 template<typename T>
 using QOhosSupplier = std::function<T()>;
+
+namespace qohoscommon_p_h_detail {
+
+template<typename>
+struct IsStdOptional : std::false_type {};
+
+template<typename T>
+struct IsStdOptional<std::optional<T>> : std::true_type {};
+
+template<typename T>
+constexpr bool isStdOptional = IsStdOptional<T>::value;
+
+}
+
+template<typename T, typename Func>
+QOhosInvokeResult<Func, T> qAndThen(const std::optional<T> &opt, Func &&func);
+
+template<typename T, typename Func>
+std::optional<std::remove_cv_t<QOhosInvokeResult<Func, T>>> qTransform(const std::optional<T> &opt, Func &&func);
 
 template<typename... Args>
 class QOhosTaskPromise
@@ -195,6 +215,10 @@ namespace QtOhos {
 template<typename T>
 std::shared_ptr<T> moveToSharedPtr(T &&obj);
 
+// leaves func empty, which moving a std::function does not guarantee
+template<typename Signature>
+std::shared_ptr<std::function<Signature>> takeFunctionToSharedPtr(std::function<Signature> &func);
+
 template<typename T>
 std::shared_ptr<T> makeSharedPtrWithAttachedExtraData(
     std::shared_ptr<T> baseSharedPtr, std::shared_ptr<void> extraData);
@@ -204,6 +228,24 @@ std::weak_ptr<T> makeWeakPtr(const std::shared_ptr<T> &obj);
 
 std::shared_ptr<void> makeDestroyNotifier(std::function<void()> callOnDestroy);
 
+}
+
+template<typename T, typename Func>
+QOhosInvokeResult<Func, T> qAndThen(const std::optional<T> &opt, Func &&func)
+{
+    static_assert(
+        qohoscommon_p_h_detail::isStdOptional<QOhosInvokeResult<Func, T>>,
+        "func must return a std::optional");
+    return opt.has_value() ? func(*opt) : QOhosInvokeResult<Func, T>();
+}
+
+template<typename T, typename Func>
+std::optional<std::remove_cv_t<QOhosInvokeResult<Func, T>>> qTransform(const std::optional<T> &opt, Func &&func)
+{
+    using TransformedT = std::remove_cv_t<QOhosInvokeResult<Func, T>>;
+    return opt.has_value()
+        ? std::optional<TransformedT>(func(*opt))
+        : std::optional<TransformedT>();
 }
 
 template<typename Func, Func func>
@@ -272,6 +314,12 @@ template<typename T>
 std::shared_ptr<T> moveToSharedPtr(T &&obj)
 {
     return std::make_shared<T>(std::forward<T>(obj));
+}
+
+template<typename Signature>
+std::shared_ptr<std::function<Signature>> takeFunctionToSharedPtr(std::function<Signature> &func)
+{
+    return std::make_shared<std::function<Signature>>(std::exchange(func, nullptr));
 }
 
 template<typename T>

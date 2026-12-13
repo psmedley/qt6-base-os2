@@ -376,7 +376,7 @@ void QTimer::singleShotImpl(std::chrono::nanoseconds ns, Qt::TimerType timerType
         // itself. And QThread::currentThread() is among the few QObjects we know that will
         // most certainly be there. Note that one can actually call singleShot before the
         // QApplication is created!
-        if (!receiver && QThread::currentThread() == QCoreApplicationPrivate::mainThread()) {
+        if (!receiver && QThread::isMainThread()) {
             // reuse main thread as context object
             receiver = QThread::currentThread();
         } else if (!receiver) {
@@ -639,8 +639,8 @@ QBindable<bool> QTimer::bindableSingleShot()
     \brief the timeout interval in milliseconds
 
     The default value for this property is 0.  A QTimer with a timeout
-    interval of 0 will time out as soon as all the events in the window
-    system's event queue have been processed.
+    interval of 0 will time out as soon as possible, though the ordering
+    between zero timers and other sources of events is unspecified.
 
     \include qtimer.cpp eventloop-busy
 

@@ -1220,8 +1220,8 @@ private:
  */
 void tst_QLocalSocket::processConnection()
 {
-#if !QT_CONFIG(process)
-    QSKIP("No qprocess support");
+#if !QT_CONFIG(process) || defined(Q_OS_HARMONY)
+    QSKIP("Skipped, cannot launch helper on this platform");
 #else
 
 #ifdef Q_OS_WIN
@@ -1699,6 +1699,11 @@ void tst_QLocalSocket::verifySocketOptions()
    QFETCH(QString, service);
    QFETCH(QLocalServer::SocketOption, opts);
    QFETCH(QFile::Permissions, perms);
+
+#ifdef Q_OS_HARMONY
+    if (perms.testFlag(QFile::ExeUser))
+        QSKIP("access(X_OK) always fails on Unix domain sockets on HarmonyOS");
+#endif
 
    CrashSafeLocalServer server;
    server.setSocketOptions(opts);

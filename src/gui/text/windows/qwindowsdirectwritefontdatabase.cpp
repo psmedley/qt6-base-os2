@@ -18,6 +18,11 @@ QT_BEGIN_NAMESPACE
 // Defined in gui/text/qfontdatabase.cpp
 Q_GUI_EXPORT QFontDatabase::WritingSystem qt_writing_system_for_script(int script);
 
+// MinGW does not always define this
+#ifndef E_NOT_SUFFICIENT_BUFFER
+#  define E_NOT_SUFFICIENT_BUFFER HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+#endif
+
 template<typename T>
 struct DirectWriteScope {
     DirectWriteScope(T *res = nullptr) : m_res(res) {}
@@ -277,11 +282,14 @@ QSupportedWritingSystems QWindowsDirectWriteFontDatabase::supportedWritingSystem
                                            &exists);
         if (SUCCEEDED(hr) && exists) {
             writingSystems = QPlatformFontDatabase::writingSystemsFromOS2Table(reinterpret_cast<const char *>(tableData), tableSize);
+            face->ReleaseFontTable(tableContext);
         } else { // Fall back to checking first character of each Unicode range in font (may include too many writing systems)
             quint32 rangeCount;
             hr = face1->GetUnicodeRanges(0, nullptr, &rangeCount);
 
-            if (rangeCount > 0) {
+            // Documented to return E_NO_SUFFICIENT_BUFFER when provided maxRangeCount is too
+            // small
+            if (hr == E_NOT_SUFFICIENT_BUFFER && rangeCount > 0) {
                 QVarLengthArray<DWRITE_UNICODE_RANGE, QChar::ScriptCount> ranges(rangeCount);
 
                 hr = face1->GetUnicodeRanges(rangeCount, ranges.data(), &rangeCount);
@@ -515,10 +523,10 @@ QStringList QWindowsDirectWriteFontDatabase::addApplicationFont(const QByteArray
         bool hasDefaultLocale = GetUserDefaultLocaleName(defaultLocale, LOCALE_NAME_MAX_LENGTH) != 0;
         wchar_t englishLocale[] = L"en-us";
 
-        static const int SMOOTH_SCALABLE = 0xffff;
-        const bool scalable = true;
-        const bool antialias = false;
-        const int size = SMOOTH_SCALABLE;
+        constexpr int SMOOTH_SCALABLE = 0xffff;
+        constexpr bool scalable = true;
+        constexpr bool antialias = false;
+        constexpr int size = SMOOTH_SCALABLE;
 
         QSupportedWritingSystems writingSystems = supportedWritingSystems(face);
         DirectWriteScope<IDWriteFontFace3> face3;
@@ -540,9 +548,6 @@ QStringList QWindowsDirectWriteFontDatabase::addApplicationFont(const QByteArray
                                            style,
                                            weight,
                                            fixed,
-                                           size,
-                                           antialias,
-                                           scalable,
                                            color](const QString &familyName,
                                                   const QString &styleName)
             {

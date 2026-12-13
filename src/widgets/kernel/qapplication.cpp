@@ -79,6 +79,7 @@
 #include "qdatetime.h"
 
 #include <qpa/qplatformwindow.h>
+#include <qpa/qplatformwindow_p.h>
 
 #include <qtwidgets_tracepoints_p.h>
 
@@ -2563,9 +2564,7 @@ bool QApplication::notify(QObject *receiver, QEvent *e)
         return true;
     }
 
-#ifndef QT_NO_DEBUG
-    QCoreApplicationPrivate::checkReceiverThread(receiver);
-#endif
+    QCoreApplicationPrivate::checkReceiverThread(receiver, "QApplication::notify");
 
     const bool isWindowType = receiver->isWindowType();
     const bool isWidgetType = receiver->isWidgetType();
@@ -3201,22 +3200,13 @@ bool QApplication::notify(QObject *receiver, QEvent *e)
 #endif // QT_NO_GESTURES
 #ifdef Q_OS_MACOS
         // Enable touch events on enter, disable on leave.
-        typedef void (*RegisterTouchWindowFn)(QWindow *,  bool);
         case QEvent::Enter:
-            if (w->testAttribute(Qt::WA_AcceptTouchEvents)) {
-                RegisterTouchWindowFn registerTouchWindow = reinterpret_cast<RegisterTouchWindowFn>(
-                    QFunctionPointer(platformNativeInterface()->nativeResourceFunctionForIntegration("registertouchwindow")));
-                if (registerTouchWindow)
-                    registerTouchWindow(w->window()->windowHandle(), true);
-            }
-            res = d->notify_helper(receiver, e);
-            break;
         case QEvent::Leave:
             if (w->testAttribute(Qt::WA_AcceptTouchEvents)) {
-                RegisterTouchWindowFn registerTouchWindow = reinterpret_cast<RegisterTouchWindowFn>(
-                        QFunctionPointer(platformNativeInterface()->nativeResourceFunctionForIntegration("registertouchwindow")));
-                if (registerTouchWindow)
-                    registerTouchWindow(w->window()->windowHandle(), false);
+                if (QWindow *window = w->window()->windowHandle()) {
+                    if (auto *cocoaWindow = window->nativeInterface<QNativeInterface::Private::QCocoaWindow>())
+                        cocoaWindow->enableTrackpadTouchDelivery(e->type() == QEvent::Enter);
+                }
             }
             res = d->notify_helper(receiver, e);
             break;
@@ -3824,11 +3814,14 @@ bool QApplicationPrivate::translateRawTouchEvent(QWidget *window, const QTouchEv
         QWidget *targetWidget = static_cast<QWidget *>(target.data());
 
 #ifdef Q_OS_MACOS
-        // Single-touch events are normally not sent unless WA_TouchPadAcceptSingleTouchEvents is set.
-        // In Qt 4 this check was in OS X-only code. That behavior is preserved here by the #ifdef.
+        // On macOS single-touch events are not sent unless WA_TouchPadAcceptSingleTouchEvents is set.
+        // We also have similar logic in the Cocoa platform plugin for non-widget windows, with slight
+        // behavior difference in how we deal with the last remaining point (we release it prematurely).
+        // It's unclear why this code is macOS only. FIXME: Unify behavior for macOS, and across platforms.
         if (touchPoints.count() == 1
             && device->type() == QInputDevice::DeviceType::TouchPad
-            && !targetWidget->testAttribute(Qt::WA_TouchPadAcceptSingleTouchEvents))
+            && !targetWidget->testAttribute(Qt::WA_TouchPadAcceptSingleTouchEvents)
+            && !targetWidget->testAttribute(Qt::WA_WState_AcceptedTouchBeginEvent))
             continue;
 #endif
 

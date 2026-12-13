@@ -3275,8 +3275,8 @@ void QDomDocumentTypePrivate::save(QTextStream& s, int, int indent) const
     \ingroup xml-tools
 
     The QDomDocumentType class allows read-only access to some of the
-    data structures in the DTD: it can return a map of all entities()
-    and notations(). In addition the function name() returns the name
+    data structures in the DTD: it can return maps of entities() and
+    notations(). In addition the function name() returns the name
     of the document type as specified in the &lt;!DOCTYPE name&gt;
     tag. This class also provides the publicId(), systemId() and
     internalSubset() functions.
@@ -3330,7 +3330,14 @@ QString QDomDocumentType::name() const
 }
 
 /*!
-    Returns a map of all entities described in the DTD.
+    Returns a map of the entities described in the DTD.
+
+    \note Only entities declared with a public or a system identifier are
+    represented. The parser expands internal entities and discards their
+    declarations, so those do not appear in this map. The internal subset
+    itself is still available verbatim from internalSubset().
+
+    \sa notations(), internalSubset(), QDomDocument::setContent()
 */
 QDomNamedNodeMap QDomDocumentType::entities() const
 {
@@ -5373,42 +5380,6 @@ QDomNodePrivate* QDomEntityPrivate::cloneNode(bool deep)
     return p;
 }
 
-/*
-  Encode an entity value upon saving.
-*/
-static QByteArray encodeEntity(const QByteArray& str)
-{
-    QByteArray tmp(str);
-    int len = tmp.size();
-    int i = 0;
-    const char* d = tmp.constData();
-    while (i < len) {
-        if (d[i] == '%'){
-            tmp.replace(i, 1, "&#60;");
-            d = tmp.constData();
-            len += 4;
-            i += 5;
-        }
-        else if (d[i] == '"') {
-            tmp.replace(i, 1, "&#34;");
-            d = tmp.constData();
-            len += 4;
-            i += 5;
-        } else if (d[i] == '&' && i + 1 < len && d[i+1] == '#') {
-            // Don't encode &lt; or &quot; or &custom;.
-            // Only encode character references
-            tmp.replace(i, 1, "&#38;");
-            d = tmp.constData();
-            len += 4;
-            i += 5;
-        } else {
-            ++i;
-        }
-    }
-
-    return tmp;
-}
-
 void QDomEntityPrivate::save(QTextStream& s, int, int) const
 {
     QString _name = name;
@@ -5416,7 +5387,10 @@ void QDomEntityPrivate::save(QTextStream& s, int, int) const
         _name = u"% "_s + _name.mid(1);
 
     if (m_sys.isNull() && m_pub.isNull()) {
-        s << "<!ENTITY " << _name << " \"" << encodeEntity(value.toUtf8()) << "\">" << Qt::endl;
+        // entity nodes are only ever created for external entity declarations,
+        // so at least one of the two IDs is non-null. If we ever change this again,
+        // we need to re-activate this branch (see git history for historic version).
+        Q_UNREACHABLE();
     } else {
         s << "<!ENTITY " << _name << ' ';
         if (m_pub.isNull()) {
@@ -5450,6 +5424,11 @@ void QDomEntityPrivate::save(QTextStream& s, int, int) const
     This class represents an entity in an XML document, either parsed
     or unparsed. Note that this models the entity itself not the
     entity declaration.
+
+    \note Only entities declared with a public or a system identifier are
+    represented. The parser expands internal entities and discards their
+    declarations, so a QDomEntity is never created for them. See
+    QDomDocument::setContent() for how entity references are handled.
 
     DOM does not support editing entity nodes; if a user wants to make
     changes to the contents of an entity, every related
@@ -6361,7 +6340,10 @@ bool QDomDocument::setContent(const QString& text, bool namespaceProcessing,
     \list
     \li References to internal general entities and character entities occurring in the
         content are included. The result is a QDomText node with the references replaced
-        by their corresponding entity values.
+        by their corresponding entity values. The declaration itself is not retained: it
+        does not appear in QDomDocumentType::entities(), and toString() does not
+        reproduce it, although QDomDocumentType::internalSubset() still returns the
+        internal subset verbatim.
     \li References to parameter entities occurring in the internal subset are included.
         The result is a QDomDocumentType node which contains entity and notation declarations
         with the references replaced by their corresponding entity values.

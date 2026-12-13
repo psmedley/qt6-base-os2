@@ -60,7 +60,7 @@ std::optional<QOhosWindowProxy::ModalityType> mapQtWindowModalityToOhosOrDefault
 
     switch (windowModality) {
     case Qt::WindowModality::NonModal:
-        return {};
+        return std::nullopt;
     case Qt::WindowModality::WindowModal:
         return ModalityType::WINDOW_MODALITY;
     case Qt::WindowModality::ApplicationModal:
@@ -71,7 +71,7 @@ std::optional<QOhosWindowProxy::ModalityType> mapQtWindowModalityToOhosOrDefault
         "%s: got illegal Qt::WindowModality value (%d), using the default instead",
         Q_FUNC_INFO, static_cast<int>(windowModality));
 
-    return {};
+    return std::nullopt;
 }
 
 template<typename ...SignalParams>
@@ -268,6 +268,15 @@ ViewTypeInfo determineViewTypeAndLogicalParent(const QOhosPlatformWindow *platfo
     };
 }
 
+// Reads the QWindow flags, since the platform flags drop the hint on frameless windows.
+// QWidget gives popups and tool tips the hint by default, so they are excluded.
+bool hasMaximizeButtonHintForSubWindow(const QWindow *qWindow)
+{
+    const auto windowType = qWindow->type();
+    return qWindow->flags().testFlag(Qt::WindowMaximizeButtonHint)
+        && windowType != Qt::Popup && windowType != Qt::ToolTip;
+}
+
 QBitmap getCursorBitmap(const QCursor &cursor)
 {
     return cursor.bitmap();
@@ -374,7 +383,7 @@ std::optional<QColor> tryGetBackgroundColorFromWindow(QWindow *window)
         QColor backgroundColor = palette.color(QPalette::Window);
         return backgroundColor;
     }
-    return {};
+    return std::nullopt;
 }
 
 }
@@ -401,8 +410,8 @@ std::shared_ptr<QOhosWindowProxy> QOhosView::tryCreateWindowProxyIfNeeded(ViewTy
         if (useAutoStartedMainWindow) {
             QOhosWindowProxy::ExistingMainWindowCreateInfo createInfo;
             createInfo.qWindowRef = QtOhos::QObjectThreadSafeRef(qWindow);
-            createInfo.qAbilityInstanceId =  QtOhos::evalInJsThread([](QtOhos::JsState &jsState) {
-                return jsState.defaultQAbilityPeer()->instanceId();
+            createInfo.qAbilityInstanceId =  QOhosJsThreadGateway::eval([](QOhosJsState &jsState) {
+                return QtOhos::JsState::castFrom(jsState).defaultQAbilityPeer()->instanceId();
             },
             Q_FUNC_INFO);
             result = QOhosWindowProxy::createForExistingMainWindow(createInfo);
@@ -467,6 +476,12 @@ std::shared_ptr<QOhosWindowProxy> QOhosView::tryCreateWindowProxyIfNeeded(ViewTy
         createInfo.decorEnabled = window->decorationPreset() != QOhosPlatformWindow::DecorationPreset::Frameless;
         createInfo.disableWindowFocusableBeforeLoadContentHack = window->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus);
         createInfo.modal = qWindow->modality() != Qt::NonModal;
+        // Sub window maximize is supported since API 19, but its maximize button can be
+        // hidden only since API 26, which the fixed-size state needs.
+        constexpr int minApiVersionWithSupportedWindowModesPerWindow = 26;
+        createInfo.maximizeSupported =
+            QOhosDeviceInfo::sdkApiVersion() >= minApiVersionWithSupportedWindowModesPerWindow
+            && hasMaximizeButtonHintForSubWindow(qWindow);
         createInfo.windowRect = window->lastRequestedWindowFrameGeometry();
         result = parentWindowProxy->createSubWindow(createInfo);
 
@@ -708,7 +723,12 @@ void QOhosView::setWindowKeepScreenOn(bool keepScreenOn)
 
 void QOhosView::setFixedSizeStateEnabled(bool enabled)
 {
-    if (m_ohosWindowProxy == nullptr || viewType() != ViewType::MainWindow)
+    if (m_ohosWindowProxy == nullptr)
+        return;
+
+    const bool systemMaximizable = viewType() == ViewType::MainWindow
+        || (viewType() == ViewType::SubWindow && m_ohosWindowProxy->isSubWindowMaximizeSupported());
+    if (!systemMaximizable)
         return;
 
     if (queryQOhosRuntimeDeviceAndMode() == QOhosRuntimeDeviceTypeAndMode::HandheldDeviceFullScreen) {
@@ -721,7 +741,9 @@ void QOhosView::setFixedSizeStateEnabled(bool enabled)
     using SupportWindowMode = QOhosWindowProxy::SupportWindowMode;
     const auto supportedWindowModes = enabled
         ? std::set<SupportWindowMode>({SupportWindowMode::FLOATING})
-        : std::set<SupportWindowMode>({SupportWindowMode::FULL_SCREEN, SupportWindowMode::FLOATING, SupportWindowMode::SPLIT});
+        : viewType() == ViewType::MainWindow
+            ? std::set<SupportWindowMode>({SupportWindowMode::FULL_SCREEN, SupportWindowMode::FLOATING, SupportWindowMode::SPLIT})
+            : std::set<SupportWindowMode>({SupportWindowMode::FULL_SCREEN, SupportWindowMode::FLOATING});
 
     m_ohosWindowProxy->setSupportedWindowModes(supportedWindowModes);
 }
@@ -971,13 +993,16 @@ void QOhosView::showImmediate()
                 preventSubWindowClose);
         }
 
+        m_viewType = currentViewTypeInfo.viewType;
+        setOrResetWindowProxy(qOhosWindowProxy, currentViewTypeInfo.optLogicalParent);
+
         if (qOhosWindowProxy != nullptr) {
             m_nativeNode->setParent(qOhosWindowProxy->nodeXComponent());
             m_nativeNode->fillToParent();
         }
-
-        m_viewType = currentViewTypeInfo.viewType;
-        setOrResetWindowProxy(qOhosWindowProxy, currentViewTypeInfo.optLogicalParent);
+#if QT_CONFIG(draganddrop)
+        m_nativeNode->enableDropDisallowedBadge();
+#endif
     } else {
         syncWindowStateImmediate();
     }
@@ -1001,15 +1026,32 @@ void QOhosView::showImmediate()
     }
 
     if (m_ohosWindowProxy != nullptr) {
-        restoreMainWindow();
+        if (hadWindowProxy)
+            restoreMainWindow();
         showWindow();
     }
 
+    // A sub window ignores maximize requests until it is shown.
+    if (viewType() == ViewType::SubWindow && m_ohosWindowProxy != nullptr) {
+        const auto windowStates = m_ownerWindow->windowStates();
+        if (windowStates.testFlag(Qt::WindowState::WindowFullScreen))
+            setFullScreen();
+        else if (windowStates.testFlag(Qt::WindowState::WindowMaximized))
+            maximize();
+    }
+
     auto *surface = surfaceOrNull();
-    if (surface != nullptr)
+    const bool isVulkanWindow =
+        m_ownerWindow && m_ownerWindow->surfaceType() == QSurface::VulkanSurface;
+    if (surface != nullptr && !isVulkanWindow)
         surface->clearNativeWindowSurface();
 
     m_nativeNode->setVisibility(true);
+
+    // Mirrors hide(): ArkUI does not report the node visibility change for an
+    // embedded window, so the view has to.
+    if (viewType() == ViewType::EmbeddedWindow)
+        Q_EMIT windowVisibilityChange(true);
 }
 
 void QOhosView::applyPhoneWindowChrome()
@@ -1033,10 +1075,18 @@ void QOhosView::setFullScreen()
     if (windowProxy == nullptr)
         return;
 
-    if (!QOhosDeviceInfo::isPhone())
-        windowProxy->maximize(QOhosWindowProxy::MaximizePresentation::ENTER_IMMERSIVE);
-    else
+    if (QOhosDeviceInfo::isPhone()) {
         applyPhoneWindowChrome();
+        return;
+    }
+
+    if (!isMaximizeRequestSupportedOrLogWarning()) {
+        QOhosPlatformWindow::fromQWindow(m_ownerWindow)->resetRefusedMaximizeState();
+        return;
+    }
+
+    if (!windowProxy->tryMaximize(QOhosWindowProxy::MaximizePresentation::ENTER_IMMERSIVE))
+        QOhosPlatformWindow::fromQWindow(m_ownerWindow)->resetRefusedMaximizeState();
 }
 
 void QOhosView::recover()
@@ -1082,8 +1132,16 @@ void QOhosView::requestActivate()
 void QOhosView::maximize()
 {
     auto *windowProxy = flushedWindowProxyOrNull();
-    if (windowProxy != nullptr)
-        windowProxy->maximize(QOhosWindowProxy::MaximizePresentation::EXIT_IMMERSIVE);
+    if (windowProxy == nullptr)
+        return;
+
+    if (!isMaximizeRequestSupportedOrLogWarning()) {
+        QOhosPlatformWindow::fromQWindow(m_ownerWindow)->resetRefusedMaximizeState();
+        return;
+    }
+
+    if (!windowProxy->tryMaximize(QOhosWindowProxy::MaximizePresentation::EXIT_IMMERSIVE))
+        QOhosPlatformWindow::fromQWindow(m_ownerWindow)->resetRefusedMaximizeState();
 }
 
 std::unique_ptr<QOhosView> QOhosView::createForWindow(QOhosPlatformWindow *window, QOhosPropertiesProvider windowPropertiesProvider)
@@ -1210,6 +1268,16 @@ QOhosSurface *QOhosView::surfaceOrNull() const
     return m_nativeNode->surfaceOrNull();
 }
 
+QHarmonyJsObjectRef QOhosView::abilityObjectRef() const
+{
+    return m_ohosWindowProxy ? m_ohosWindowProxy->abilityObjectRef() : QHarmonyJsObjectRef();
+}
+
+QHarmonyJsObjectRef QOhosView::jsWindowObjectRef() const
+{
+    return m_ohosWindowProxy ? m_ohosWindowProxy->jsWindowObjectRef() : QHarmonyJsObjectRef();
+}
+
 WId QOhosView::viewWindowId() const
 {
     return m_nativeNode->windowId();
@@ -1245,6 +1313,11 @@ void QOhosView::setNativeNodeVisibility(bool visible)
 
 void QOhosView::hideMainWindow()
 {
+    if (m_ohosWindowProxy == nullptr) {
+        setNativeNodeVisibility(false);
+        return;
+    }
+
     if (m_ohosWindowProxy->tryHideAbility()) {
         m_lastMainWindowHideMethod = WindowHideMethod::HideAbility;
         return;
@@ -1750,6 +1823,34 @@ bool QOhosView::consumePendingSelfMinimizeEcho()
         return false;
 
     --m_pendingSelfMinimizeEchoes;
+    return true;
+}
+
+bool QOhosView::isFixedSizeStateEnabled() const
+{
+    return m_windowPropertiesProvider
+        .tryGetProperty<bool, &QOhosPlatformWindow::windowFixedSizeStateProperty>()
+        .value_or(false);
+}
+
+bool QOhosView::isMaximizeRequestSupportedOrLogWarning() const
+{
+    if (viewType() != ViewType::SubWindow)
+        return true;
+
+    if (!m_ohosWindowProxy->isSubWindowMaximizeSupported()) {
+        qCWarning(QtForOhos) << Q_FUNC_INFO << m_ownerWindow
+            << "maximize request ignored: the sub window was created without maximize support"
+               " (requires API 26, Qt::WindowMaximizeButtonHint and free window mode at creation)";
+        return false;
+    }
+
+    if (isFixedSizeStateEnabled()) {
+        qCWarning(QtForOhos) << Q_FUNC_INFO << m_ownerWindow
+            << "maximize request ignored: the sub window has a fixed size";
+        return false;
+    }
+
     return true;
 }
 

@@ -15,9 +15,9 @@
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QtGui/private/qabstractfileiconengine_p.h>
 #include <initializer_list>
-#include <qohosenums.h>
 #include <qohosjsmain.h>
 #include <qohosjsutils.h>
+#include <qohosqpaenums.h>
 #include <qohosutils.h>
 #include <qpa/qplatformfontdatabase.h>
 #include <qpa/qplatformintegration.h>
@@ -34,6 +34,16 @@ QColor makeInactiveOrDisabledFromColor(const QColor &color)
     disabledColor.setAlphaF(qBound(0.0, color.alphaF() * 0.4, 1.0));
 
     return disabledColor;
+}
+
+QColor makeOverlayCompositedOnSurface(const QColor &overlay, const QColor &surface)
+{
+    const auto alpha = overlay.alphaF();
+
+    return QColor::fromRgbF(
+        overlay.redF() * alpha + surface.redF() * (1.0 - alpha),
+        overlay.greenF() * alpha + surface.greenF() * (1.0 - alpha),
+        overlay.blueF() * alpha + surface.blueF() * (1.0 - alpha));
 }
 
 struct PalettesColors
@@ -62,12 +72,10 @@ struct PalettesColors
     QColor window;
 };
 
-PalettesColors makePalettesColorsLight()
+PalettesColors makePalettesColorsLight(const QColor &accentColor)
 {
     const auto activeWindow = QColor("#FFFFFFFF");
     const auto activeButtonText = QColor("#0A59F7");
-    const auto activeHighlight = QColor("#FF007DFF");
-    const auto highlighted = QColor("#FF0A59F7");
     const auto textPrimary = QColor("#FF182431");
 
     return {
@@ -75,13 +83,13 @@ PalettesColors makePalettesColorsLight()
         .inactiveWindow = makeInactiveOrDisabledFromColor(activeWindow),
         .activeButtonText = activeButtonText,
         .inactiveButtonText = makeInactiveOrDisabledFromColor(activeButtonText),
-        .activeHighlight = activeHighlight,
-        .inactiveHighlight = makeInactiveOrDisabledFromColor(activeHighlight),
+        .activeHighlight = accentColor,
+        .inactiveHighlight = makeInactiveOrDisabledFromColor(accentColor),
         .clickEffect = QColor("#1A000000"),
         .hover = QColor("#0D000000"),
         .foregroundContrary = QColor("#FFFFFF"),
-        .highlighted = highlighted,
-        .inactiveHighlighted = makeInactiveOrDisabledFromColor(highlighted),
+        .highlighted = accentColor,
+        .inactiveHighlighted = makeInactiveOrDisabledFromColor(accentColor),
         .textPrimary = textPrimary,
         .inactiveTextPrimary = textPrimary,
         .disabledTextPrimary = makeInactiveOrDisabledFromColor(textPrimary),
@@ -96,12 +104,10 @@ PalettesColors makePalettesColorsLight()
     };
 };
 
-PalettesColors makePalettesColorsDark()
+PalettesColors makePalettesColorsDark(const QColor &accentColor)
 {
     const auto activeWindow = QColor("#18181A");
     const auto activeButtonText = QColor("#3F97E9");
-    const auto activeHighlight = QColor("#006CDE");
-    const auto highlighted = QColor("#3F97E9");
     const auto textPrimary = QColor("#DBFFFFFF");
 
     return {
@@ -109,13 +115,13 @@ PalettesColors makePalettesColorsDark()
         .inactiveWindow = makeInactiveOrDisabledFromColor(activeWindow),
         .activeButtonText = activeButtonText,
         .inactiveButtonText = makeInactiveOrDisabledFromColor(activeButtonText),
-        .activeHighlight = activeHighlight,
-        .inactiveHighlight = makeInactiveOrDisabledFromColor(activeHighlight),
+        .activeHighlight = accentColor,
+        .inactiveHighlight = makeInactiveOrDisabledFromColor(accentColor),
         .clickEffect = QColor("#26FFFFFF"),
         .hover = QColor("#19FFFFFF"),
         .foregroundContrary = QColor("#E5E5E5"),
-        .highlighted = highlighted,
-        .inactiveHighlighted = makeInactiveOrDisabledFromColor(highlighted),
+        .highlighted = accentColor,
+        .inactiveHighlighted = makeInactiveOrDisabledFromColor(accentColor),
         .textPrimary = textPrimary,
         .inactiveTextPrimary = textPrimary,
         .disabledTextPrimary = makeInactiveOrDisabledFromColor(textPrimary),
@@ -138,26 +144,26 @@ struct ButtonPaletteColors
     QColor enabledDefaultButtonText;
 };
 
-ButtonPaletteColors makeButtonPaletteColorsLight()
+ButtonPaletteColors makeButtonPaletteColorsLight(const QColor &accentColor)
 {
     const auto activeButton = QColor("#0C182431");
 
     return {
         .activeButton = activeButton,
         .inactiveButton = makeInactiveOrDisabledFromColor(activeButton),
-        .focusedOutline = QColor("#007DFF"),
+        .focusedOutline = accentColor,
         .enabledDefaultButtonText = QColor("#FFFFFFFF"),
     };
 };
 
-ButtonPaletteColors makeButtonPaletteColorsDark()
+ButtonPaletteColors makeButtonPaletteColorsDark(const QColor &accentColor)
 {
     const auto activeButton = QColor("#19FFFFFF");
 
     return {
         .activeButton = activeButton,
         .inactiveButton = makeInactiveOrDisabledFromColor(activeButton),
-        .focusedOutline = QColor("#3F97E9"),
+        .focusedOutline = accentColor,
         .enabledDefaultButtonText = QColor("#E5E5E5"),
     };
 }
@@ -184,7 +190,6 @@ ToolButtonPaletteColors makeToolButtonPaletteColorsDark()
 struct SystemPaletteColors
 {
     QColor activeWindowFrame;
-    QColor inactiveWindowFrame;
     QColor textHint;
     QColor textTertiary;
 };
@@ -193,7 +198,6 @@ SystemPaletteColors makeSystemButtonPaletteColorsLight()
 {
     return {
         .activeWindowFrame = QColor("#FFE4E4E4"),
-        .inactiveWindowFrame = QColor("#FFF2F3F5"),
         .textHint = QColor("#99182431"),
         .textTertiary = QColor("#66182431"),
     };
@@ -203,7 +207,6 @@ SystemPaletteColors makeSystemButtonPaletteColorsDark()
 {
     return {
         .activeWindowFrame = QColor("#FF000000"),
-        .inactiveWindowFrame = QColor("#FF18181A"),
         .textHint = QColor("#99FFFFFF"),
         .textTertiary = QColor("#66FFFFFF"),
     };
@@ -238,23 +241,23 @@ struct TabBarPaletteColors
     QColor disabledWindowText;
 };
 
-TabBarPaletteColors makeTabBarPaletteColorsLight()
+TabBarPaletteColors makeTabBarPaletteColorsLight(const QColor &accentColor)
 {
     const auto inactiveWindowText = QColor("#99182431");
 
     return {
-        .activeWindowText = QColor("#FF007DFF"),
+        .activeWindowText = accentColor,
         .inactiveWindowText = inactiveWindowText,
         .disabledWindowText = makeInactiveOrDisabledFromColor(inactiveWindowText),
     };
 };
 
-TabBarPaletteColors makeTabBarPaletteColorsDark()
+TabBarPaletteColors makeTabBarPaletteColorsDark(const QColor &accentColor)
 {
     const auto inactiveWindowText = QColor("#99FFFFFF");
 
     return {
-        .activeWindowText = QColor("#FF3F97E9"),
+        .activeWindowText = accentColor,
         .inactiveWindowText = inactiveWindowText,
         .disabledWindowText = makeInactiveOrDisabledFromColor(inactiveWindowText),
     };
@@ -281,6 +284,25 @@ TextLineEditPaletteColors makeTextLineEditPaletteColorsDark()
     return {
         .textEditBackground = textEditBackground,
         .inactiveTextEditBackground = makeInactiveOrDisabledFromColor(textEditBackground),
+    };
+}
+
+struct ComboBoxPaletteColors
+{
+    QColor buttonBackground;
+};
+
+ComboBoxPaletteColors makeComboBoxPaletteColorsLight()
+{
+    return {
+        .buttonBackground = QColor("#0C000000"),
+    };
+};
+
+ComboBoxPaletteColors makeComboBoxPaletteColorsDark()
+{
+    return {
+        .buttonBackground = QColor("#33FFFFFF"),
     };
 }
 
@@ -359,52 +381,55 @@ struct AllPalletesColors
     MenuPaletteColors menu;
     TabBarPaletteColors tabBar;
     TextLineEditPaletteColors textLineEdit;
+    ComboBoxPaletteColors comboBox;
     GroupboxPaletteColors groupBox;
     HeaderPaletteColors header;
     TooltipPaletteColors toolTip;
 };
 
-AllPalletesColors makeAllPalettesColorsLight()
+AllPalletesColors makeAllPalettesColorsLight(const QColor &accentColor)
 {
-    const auto palettes = makePalettesColorsLight();
+    const auto palettes = makePalettesColorsLight(accentColor);
 
     return {
         .palettes = palettes,
-        .button = makeButtonPaletteColorsLight(),
+        .button = makeButtonPaletteColorsLight(accentColor),
         .toolButton = makeToolButtonPaletteColorsLight(),
         .system = makeSystemButtonPaletteColorsLight(),
         .menu = makeMenuPaletteColorsLight(palettes),
-        .tabBar = makeTabBarPaletteColorsLight(),
+        .tabBar = makeTabBarPaletteColorsLight(accentColor),
         .textLineEdit = makeTextLineEditPaletteColorsLight(),
+        .comboBox = makeComboBoxPaletteColorsLight(),
         .groupBox = makeGroupboxPaletteColorsLight(),
         .header = makeHeaderPaletteColorsLight(),
         .toolTip = makeTooltipPaletteColorsLight(),
     };
 }
 
-AllPalletesColors makeAllPalettesColorsDark()
+AllPalletesColors makeAllPalettesColorsDark(const QColor &accentColor)
 {
-    const auto palettes = makePalettesColorsDark();
+    const auto palettes = makePalettesColorsDark(accentColor);
 
     return {
         .palettes = palettes,
-        .button = makeButtonPaletteColorsDark(),
+        .button = makeButtonPaletteColorsDark(accentColor),
         .toolButton = makeToolButtonPaletteColorsDark(),
         .system = makeSystemButtonPaletteColorsDark(),
         .menu = makeMenuPaletteColorsDark(palettes),
-        .tabBar = makeTabBarPaletteColorsDark(),
+        .tabBar = makeTabBarPaletteColorsDark(accentColor),
         .textLineEdit = makeTextLineEditPaletteColorsDark(),
+        .comboBox = makeComboBoxPaletteColorsDark(),
         .groupBox = makeGroupboxPaletteColorsDark(),
         .header = makeHeaderPaletteColorsDark(),
         .toolTip = makeTooltipPaletteColorsDark(),
     };
 }
 
-AllPalletesColors makeAllPalettesColors(Qt::ColorScheme scheme)
+AllPalletesColors makeAllPalettesColors(Qt::ColorScheme scheme, const QColor &accentColor)
 {
     switch (scheme) {
-    case Qt::ColorScheme::Light: return makeAllPalettesColorsLight();
-    case Qt::ColorScheme::Dark: return makeAllPalettesColorsDark();
+    case Qt::ColorScheme::Light: return makeAllPalettesColorsLight(accentColor);
+    case Qt::ColorScheme::Dark: return makeAllPalettesColorsDark(accentColor);
     default:
         break;
     }
@@ -431,14 +456,33 @@ QPalette makePalette(
     return palette;
 }
 
-QPalette makePalette(std::initializer_list<std::tuple<QPalette::ColorGroup, QPalette::ColorRole, const QColor &>> brushEntries)
+QPalette makeBasePalette(const AllPalletesColors &palettesColors)
 {
-    return makePalette(QPalette(), brushEntries);
+    const auto &colors = palettesColors.palettes;
+    const auto button = makeOverlayCompositedOnSurface(
+        palettesColors.button.activeButton, colors.activeWindow);
+
+    QPalette palette(button, colors.activeWindow);
+
+    const auto textVersions = {
+        std::make_pair(QPalette::Active, colors.textPrimary),
+        std::make_pair(QPalette::Inactive, colors.inactiveTextPrimary),
+        std::make_pair(QPalette::Disabled, colors.disabledTextPrimary)};
+
+    for (const auto &groupAndText : textVersions) {
+        palette.setColor(groupAndText.first, QPalette::WindowText, groupAndText.second);
+        palette.setColor(groupAndText.first, QPalette::Text, groupAndText.second);
+        palette.setColor(groupAndText.first, QPalette::ButtonText, groupAndText.second);
+    }
+    palette.setColor(QPalette::BrightText, colors.foregroundContrary);
+
+    return palette;
 }
 
 QPalette makeButtonPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::AlternateBase, palettesColors.palettes.componentActivated},
 
@@ -472,10 +516,11 @@ QPalette makeToolButtonPalette(const AllPalletesColors &palettesColors)
 QPalette makeSystemPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::Window, palettesColors.palettes.activeWindow},
-            {QPalette::Disabled, QPalette::Window, palettesColors.palettes.inactiveWindow},
-            {QPalette::Inactive, QPalette::Window, palettesColors.palettes.inactiveWindow},
+            {QPalette::Disabled, QPalette::Window, palettesColors.palettes.activeWindow},
+            {QPalette::Inactive, QPalette::Window, palettesColors.palettes.activeWindow},
 
             {QPalette::Active, QPalette::WindowText, palettesColors.palettes.textPrimary},
             {QPalette::Disabled, QPalette::WindowText, palettesColors.palettes.disabledTextPrimary},
@@ -485,9 +530,9 @@ QPalette makeSystemPalette(const AllPalletesColors &palettesColors)
             {QPalette::Disabled, QPalette::Text, palettesColors.palettes.disabledTextPrimary},
             {QPalette::Inactive, QPalette::Text, palettesColors.palettes.inactiveTextPrimary},
 
-            {QPalette::Active, QPalette::Base, palettesColors.system.activeWindowFrame},
-            {QPalette::Disabled, QPalette::Base, palettesColors.system.inactiveWindowFrame},
-            {QPalette::Inactive, QPalette::Base, palettesColors.system.inactiveWindowFrame},
+            {QPalette::Active, QPalette::Base, palettesColors.palettes.window},
+            {QPalette::Disabled, QPalette::Base, palettesColors.palettes.window},
+            {QPalette::Inactive, QPalette::Base, palettesColors.palettes.window},
 
             {QPalette::Active, QPalette::AlternateBase, palettesColors.palettes.textPrimary},
 
@@ -505,10 +550,12 @@ QPalette makeSystemPalette(const AllPalletesColors &palettesColors)
 QPalette makeCheckBoxOrRadioButtonPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Inactive, QPalette::Base, palettesColors.palettes.switchBgOff},
             {QPalette::Inactive, QPalette::Button, palettesColors.palettes.switchOutlineOff},
             {QPalette::Active, QPalette::Button, palettesColors.palettes.highlighted},
+            {QPalette::Active, QPalette::Highlight, palettesColors.palettes.highlighted},
             {QPalette::Active, QPalette::WindowText, palettesColors.palettes.highlighted},
             {QPalette::Inactive, QPalette::WindowText, palettesColors.palettes.inactiveText},
             {QPalette::Disabled, QPalette::WindowText, palettesColors.palettes.inactiveHighlighted},
@@ -520,6 +567,7 @@ QPalette makeCheckBoxOrRadioButtonPalette(const AllPalletesColors &palettesColor
 QPalette makeComboBoxPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::AlternateBase, palettesColors.palettes.componentActivated},
             {QPalette::All, QPalette::Base, palettesColors.palettes.window},
@@ -529,13 +577,15 @@ QPalette makeComboBoxPalette(const AllPalletesColors &palettesColors)
             {QPalette::Inactive, QPalette::Text, palettesColors.palettes.inactiveHighlighted},
             {QPalette::Active, QPalette::Light, palettesColors.palettes.hover},
             {QPalette::Active, QPalette::Dark, palettesColors.palettes.clickEffect},
-            {QPalette::Active, QPalette::WindowText, palettesColors.palettes.indicatorArrow}
+            {QPalette::Active, QPalette::WindowText, palettesColors.palettes.indicatorArrow},
+            {QPalette::All, QPalette::Button, palettesColors.comboBox.buttonBackground}
         });
 }
 
 QPalette makeMenuPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::Window, palettesColors.palettes.activeWindow},
             {QPalette::Inactive, QPalette::Base, palettesColors.palettes.switchBgOff},
@@ -556,6 +606,7 @@ QPalette makeMenuPalette(const AllPalletesColors &palettesColors)
 QPalette makeMenuBarPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::ButtonText, palettesColors.palettes.textPrimary},
             {QPalette::Disabled, QPalette::ButtonText, palettesColors.menu.inactiveText},
@@ -566,6 +617,7 @@ QPalette makeMenuBarPalette(const AllPalletesColors &palettesColors)
 QPalette makeTabBarPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::WindowText, palettesColors.tabBar.activeWindowText},
             {QPalette::Inactive, QPalette::WindowText, palettesColors.tabBar.inactiveWindowText},
@@ -606,6 +658,7 @@ QPalette makeTextEditPalette(const AllPalletesColors &palettesColors)
 QPalette makeGroupBoxPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::Button, palettesColors.palettes.highlighted},
             {QPalette::Inactive, QPalette::Button, palettesColors.palettes.switchOutlineOff},
@@ -634,6 +687,7 @@ QPalette makeGroupBoxPalette(const AllPalletesColors &palettesColors)
 QPalette makeHeaderPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::Active, QPalette::Button, palettesColors.header.activeButton},
             {QPalette::Inactive, QPalette::Button, palettesColors.header.activeButton},
@@ -649,6 +703,7 @@ QPalette makeHeaderPalette(const AllPalletesColors &palettesColors)
 QPalette makeItemViewPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeSystemPalette(palettesColors),
         {
             {QPalette::Active, QPalette::Base, palettesColors.palettes.window},
             {QPalette::Inactive, QPalette::Base, palettesColors.palettes.window},
@@ -696,20 +751,22 @@ QPalette makeItemViewPalette(const AllPalletesColors &palettesColors)
 QPalette makeLabelPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
-            {QPalette::Active, QPalette::WindowText, palettesColors.palettes.highlighted},
-            {QPalette::Inactive, QPalette::WindowText, palettesColors.palettes.inactiveText},
-            {QPalette::Disabled, QPalette::WindowText, palettesColors.palettes.inactiveHighlighted},
+            {QPalette::Active, QPalette::WindowText, palettesColors.palettes.textPrimary},
+            {QPalette::Disabled, QPalette::WindowText, palettesColors.palettes.disabledTextPrimary},
+            {QPalette::Inactive, QPalette::WindowText, palettesColors.palettes.inactiveTextPrimary},
 
-            {QPalette::Active, QPalette::Text, palettesColors.palettes.highlighted},
-            {QPalette::Disabled, QPalette::Text, palettesColors.palettes.inactiveText},
-            {QPalette::Inactive, QPalette::Text, palettesColors.palettes.inactiveHighlighted},
+            {QPalette::Active, QPalette::Text, palettesColors.palettes.textPrimary},
+            {QPalette::Disabled, QPalette::Text, palettesColors.palettes.disabledTextPrimary},
+            {QPalette::Inactive, QPalette::Text, palettesColors.palettes.inactiveTextPrimary},
         });
 }
 
 QPalette makeToolTipPalette(const AllPalletesColors &palettesColors)
 {
     return makePalette(
+        makeBasePalette(palettesColors),
         {
             {QPalette::All, QPalette::Base, palettesColors.toolTip.toolTipBorder},
             {QPalette::All, QPalette::ToolTipBase, palettesColors.toolTip.toolTipBase},
@@ -717,11 +774,28 @@ QPalette makeToolTipPalette(const AllPalletesColors &palettesColors)
         });
 }
 
+QFont makeSystemFont()
+{
+    auto font = QGuiApplicationPrivate::platformIntegration()->fontDatabase()->defaultFont();
+    font.setPointSize(16);
+
+    return font;
+}
+
 QFont makeTitleFont()
 {
     auto font = QGuiApplicationPrivate::platformIntegration()->fontDatabase()->defaultFont();
     font.setPointSize(12);
     font.setBold(false);
+
+    return font;
+}
+
+QFont makeGroupBoxTitleFont()
+{
+    auto font = QGuiApplicationPrivate::platformIntegration()->fontDatabase()->defaultFont();
+    font.setPointSize(20);
+    font.setBold(true);
 
     return font;
 }
@@ -758,9 +832,24 @@ QFont makeTipLabelFont()
     return font;
 }
 
-QHash<QPlatformTheme::Palette, QPalette> makePalettesMap(Qt::ColorScheme scheme)
+QHash<QPlatformTheme::Font, QFont> makeFontsMap()
 {
-    const AllPalletesColors palettesColors = makeAllPalettesColors(scheme);
+    return {
+        {QPlatformTheme::DockWidgetTitleFont, makeTitleFont()},
+        {QPlatformTheme::GroupBoxTitleFont, makeGroupBoxTitleFont()},
+        {QPlatformTheme::ListViewFont, makeListViewFont()},
+        {QPlatformTheme::MenuBarFont, makeMenuFont()},
+        {QPlatformTheme::MenuFont, makeMenuFont()},
+        {QPlatformTheme::MenuItemFont, makeMenuFont()},
+        {QPlatformTheme::PushButtonFont, makePushButtonFont()},
+        {QPlatformTheme::SystemFont, makeSystemFont()},
+        {QPlatformTheme::TipLabelFont, makeTipLabelFont()},
+    };
+}
+
+QHash<QPlatformTheme::Palette, QPalette> makePalettesMap(Qt::ColorScheme scheme, const QColor &accentColor)
+{
+    const AllPalletesColors palettesColors = makeAllPalettesColors(scheme, accentColor);
     return {
         {QPlatformTheme::ButtonPalette, makeButtonPalette(palettesColors)},
         {QPlatformTheme::CheckBoxPalette, makeCheckBoxOrRadioButtonPalette(palettesColors)},
@@ -786,13 +875,13 @@ std::optional<bool> mapOhosThemeFromColorScheme(
 {
     switch (scheme) {
     case Qt::ColorScheme::Unknown:
-        return {};
+        return std::nullopt;
     case Qt::ColorScheme::Light:
         return false;
     case Qt::ColorScheme::Dark:
         return true;
     };
-    return {};
+    return std::nullopt;
 }
 
 Qt::ColorScheme mapOhosThemeToColorScheme(
@@ -808,9 +897,9 @@ Qt::ColorScheme mapOhosThemeToColorScheme(
     }
 }
 
-using OhosConfigurationColorMode = QtOhos::enums::ohos::app::ability::ConfigurationConstant::ColorMode;
+using OhosConfigurationColorMode = QtOhosQpa::enums::ohos::app::ability::ConfigurationConstant::ColorMode;
 
-OhosConfigurationColorMode mapOhosConfigurationColorModeFromJs(QtOhos::JsState &jsState, QNapi::Number colorModeJsEnum)
+OhosConfigurationColorMode mapOhosConfigurationColorModeFromJs(QOhosJsState &jsState, QNapi::Number colorModeJsEnum)
 {
     constexpr auto fallbackColorMode = OhosConfigurationColorMode::COLOR_MODE_NOT_SET;
     auto optColorMode = jsState.tryMapOhosEnumFromJs<OhosConfigurationColorMode>(colorModeJsEnum);
@@ -824,8 +913,8 @@ void setOhosConfigColorMode(OhosConfigurationColorMode colorMode)
         return;
     }
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &jsState) {
+    QOhosJsThreadGateway::runAndWait(
+        [&](QOhosJsState &jsState) {
             auto optQAbility = jsState.defaultQAbility();
             if (!optQAbility) {
                 qCWarning(QtForOhos, "%s: cannot set a color mode without a UIAbility", Q_FUNC_INFO);
@@ -842,14 +931,14 @@ QOhosSupplier<OhosConfigurationColorMode> makeOhosConfigColorModeDataSource(
     QOhosConsumer<OhosConfigurationColorMode> valueChangedHandler)
 {
     return QtOhos::makeOhosConfigValueDataSource<OhosConfigurationColorMode>(
-        [](QtOhos::JsState &jsState) {
+        [](QOhosJsState &jsState) {
             auto optQAbility = jsState.defaultQAbility();
             return optQAbility
                 ? mapOhosConfigurationColorModeFromJs(
                     jsState, optQAbility->eval<QNapi::Number>("context.config.colorMode"))
                 : OhosConfigurationColorMode::COLOR_MODE_NOT_SET;
         },
-        [](QtOhos::JsState &jsState, const QNapi::Object &config) {
+        [](QOhosJsState &jsState, const QNapi::Object &config) {
             return mapOhosConfigurationColorModeFromJs(jsState, config.get<QNapi::Number>("colorMode"));
         },
         std::move(valueChangedHandler));
@@ -859,17 +948,40 @@ std::optional<bool> mapOhosConfigurationColorModeToDarkModeFlag(OhosConfiguratio
 {
     switch (colorMode) {
     case OhosConfigurationColorMode::COLOR_MODE_NOT_SET:
-        return {};
+        return std::nullopt;
     case OhosConfigurationColorMode::COLOR_MODE_LIGHT:
         return false;
     case OhosConfigurationColorMode::COLOR_MODE_DARK:
         return true;
     }
 
-    return {};
+    return std::nullopt;
 }
 
-std::optional<QPixmap> tryGetFilePixmapByResourceObject(QtOhos::JsState &jsState, QNapi::Object resource)
+QColor readAccentColor(QOhosJsState &jsState)
+{
+    auto optQAbility = jsState.defaultQAbility();
+    if (!optQAbility)
+        return {};
+
+    const auto argb = static_cast<uint32_t>(
+        optQAbility->eval<QNapi::Number>(
+            "context.resourceManager.getColorByNameSync(*)",
+            {"ohos_id_color_emphasize"}));
+    return QColor::fromRgba(argb);
+}
+
+QOhosSupplier<QColor> makeOhosAccentColorDataSource(QOhosConsumer<QColor> accentColorChangedHandler)
+{
+    return QtOhos::makeOhosConfigValueDataSource<QColor>(
+        readAccentColor,
+        [](QOhosJsState &jsState, const QNapi::Object &) {
+            return readAccentColor(jsState);
+        },
+        std::move(accentColorChangedHandler));
+}
+
+std::optional<QPixmap> tryGetFilePixmapByResourceObject(QOhosJsState &jsState, QNapi::Object resource)
 {
     std::string undocumentedParamsPropertyName("params");
     auto optParams = QNapi::getOptionalPropOrEmpty<QNapi::Value>(resource, undocumentedParamsPropertyName);
@@ -877,13 +989,13 @@ std::optional<QPixmap> tryGetFilePixmapByResourceObject(QtOhos::JsState &jsState
         qOhosPrintfWarning(
             "%s: expected '%s' property not found in resource object, ignore getting pixmap",
             Q_FUNC_INFO, undocumentedParamsPropertyName.c_str());
-        return {};
+        return std::nullopt;
     }
     if (!optParams.IsArray()) {
         qOhosPrintfWarning(
             "%s: '%s' property is not an array, ignore getting pixmap",
             Q_FUNC_INFO, undocumentedParamsPropertyName.c_str());
-        return {};
+        return std::nullopt;
     }
 
     auto params = QNapi::getArrayElements<std::vector<std::string>, QNapi::String>(
@@ -892,7 +1004,7 @@ std::optional<QPixmap> tryGetFilePixmapByResourceObject(QtOhos::JsState &jsState
         qOhosPrintfWarning(
             "%s: '%s' property is empty, ignore getting pixmap",
             Q_FUNC_INFO, undocumentedParamsPropertyName.c_str());
-        return {};
+        return std::nullopt;
     }
 
     const auto resourceIdentifier = params.front();
@@ -901,7 +1013,7 @@ std::optional<QPixmap> tryGetFilePixmapByResourceObject(QtOhos::JsState &jsState
         qOhosPrintfWarning(
             "%s: '%s' property has unknown resource name, ignore getting pixmap",
             Q_FUNC_INFO, undocumentedParamsPropertyName.c_str());
-        return {};
+        return std::nullopt;
     }
 
     const auto simpleName = resourceIdentifier.substr(lastSeparatorPosition + 1);
@@ -916,12 +1028,12 @@ std::optional<QPixmap> tryGetFilePixmapByResourceObject(QtOhos::JsState &jsState
         return pixmap;
     } else {
         qOhosPrintfWarning("%s: cannot load pixmap", Q_FUNC_INFO);
-        return {};
+        return std::nullopt;
     }
 }
 
 std::optional<QPixmap> tryGetFilePixmapByFilenameExtension(
-    QtOhos::JsState &jsState, const std::string &filenameExtension)
+    QOhosJsState &jsState, const std::string &filenameExtension)
 {
     std::string ohosDotFilenameExtension = "." + filenameExtension;
     auto uniformDataType = jsState.eval<QNapi::String>(
@@ -934,7 +1046,7 @@ std::optional<QPixmap> tryGetFilePixmapByFilenameExtension(
         return tryGetFilePixmapByResourceObject(jsState, QNapi::checkedCast<QNapi::Object>(resourceValue));
     } else {
         qOhosPrintfWarning("%s: got unhandled resource result type, ignore it", Q_FUNC_INFO);
-        return {};
+        return std::nullopt;
     }
 }
 
@@ -955,8 +1067,8 @@ QOhosFileIconEngine::QOhosFileIconEngine(const QFileInfo &info, QPlatformTheme::
 QPixmap QOhosFileIconEngine::filePixmap(const QSize &size, QIcon::Mode, QIcon::State)
 {
     auto fileNameSuffix = fileInfo().suffix();
-    auto optPixmap = QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &jsState) {
+    auto optPixmap = QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &jsState) {
             return tryGetFilePixmapByFilenameExtension(jsState, fileNameSuffix.toStdString());
         },
         Q_FUNC_INFO);
@@ -969,31 +1081,28 @@ QPixmap QOhosFileIconEngine::filePixmap(const QSize &size, QIcon::Mode, QIcon::S
 }
 
 QOhosPlatformTheme::QOhosPlatformTheme()
-    : m_themesPalettes(
-        {
-            {Qt::ColorScheme::Light, makePalettesMap(Qt::ColorScheme::Light)},
-            {Qt::ColorScheme::Dark, makePalettesMap(Qt::ColorScheme::Dark)},
-        })
-    , m_fonts(
-        {
-            {DockWidgetTitleFont, makeTitleFont()},
-            {GroupBoxTitleFont, makeTitleFont()},
-            {ListViewFont, makeListViewFont()},
-            {MenuBarFont, makeMenuFont()},
-            {MenuFont, makeMenuFont()},
-            {MenuItemFont, makeMenuFont()},
-            {PushButtonFont, makePushButtonFont()},
-            {TipLabelFont, makeTipLabelFont()},
-        })
+    : m_fontsSupplier(QtOhos::makeMemoizingSupplier<std::shared_ptr<const QHash<Font, QFont>>>(
+        []() {
+            return QtOhos::moveToSharedPtr(makeFontsMap());
+        }))
     , m_wheelScrollLines(defaultWheelScrollLines)
 {
     auto colorModeDataSource = makeOhosConfigColorModeDataSource(
-        [](auto) {
+        [this](auto) {
+            refreshPalettes();
             QWindowSystemInterface::handleThemeChange<QWindowSystemInterface::SynchronousDelivery>();
         });
     m_ohosConfigDarkModeFlagSupplier = [colorModeDataSource = std::move(colorModeDataSource)]() {
         return mapOhosConfigurationColorModeToDarkModeFlag(colorModeDataSource());
     };
+
+    m_ohosAccentColorSupplier = makeOhosAccentColorDataSource(
+        [this](const auto &) {
+            refreshPalettes();
+            QWindowSystemInterface::handleThemeChange<QWindowSystemInterface::SynchronousDelivery>();
+        });
+
+    refreshPalettes();
 }
 
 void QOhosPlatformTheme::requestColorScheme(Qt::ColorScheme scheme)
@@ -1010,6 +1119,12 @@ void QOhosPlatformTheme::requestColorScheme(Qt::ColorScheme scheme)
 Qt::ColorScheme QOhosPlatformTheme::colorScheme() const
 {
     return mapOhosThemeToColorScheme(m_ohosConfigDarkModeFlagSupplier());
+}
+
+void QOhosPlatformTheme::refreshPalettes()
+{
+    if (const auto currentColorScheme = colorScheme(); currentColorScheme != Qt::ColorScheme::Unknown)
+        m_themePalette = makePalettesMap(currentColorScheme, m_ohosAccentColorSupplier());
 }
 
 QPlatformDialogHelper *QOhosPlatformTheme::createPlatformDialogHelper(DialogType type) const
@@ -1058,18 +1173,16 @@ QVariant QOhosPlatformTheme::themeHint(ThemeHint hint) const
 
 const QPalette *QOhosPlatformTheme::palette(Palette type) const
 {
-    const auto &palettes = m_themesPalettes[colorScheme()];
-    const auto it = palettes.find(type);
-    if (it != palettes.end())
+    if (const auto it = m_themePalette.find(type); it != m_themePalette.end())
         return &it.value();
-    else
-        return QPlatformTheme::palette(type);
+    return QPlatformTheme::palette(type);
 }
 
 const QFont *QOhosPlatformTheme::font(Font type) const
 {
-    const auto fontIter = m_fonts.find(type);
-    return fontIter != m_fonts.end()
+    const auto fonts = m_fontsSupplier();
+    const auto fontIter = fonts->find(type);
+    return fontIter != fonts->end()
         ? &fontIter.value()
         : QPlatformTheme::font(type);
 }

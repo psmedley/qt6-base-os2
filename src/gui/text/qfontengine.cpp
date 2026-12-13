@@ -1398,8 +1398,9 @@ int QFontEngine::glyphCount() const
     if (maxpTable.size() < 6)
         return 0;
 
-    const uchar *source = reinterpret_cast<const uchar *>(maxpTable.constData() + 4);
-    const uchar *end = source + maxpTable.size();
+    const uchar *start = reinterpret_cast<const uchar *>(maxpTable.constData());
+    const uchar *end = start + maxpTable.size();
+    const uchar *source = reinterpret_cast<const uchar *>(start + 4);
 
     quint16 count = 0;
     qSafeFromBigEndian(source, end, &count);
@@ -1692,7 +1693,9 @@ quint32 QFontEngine::getTrueTypeGlyphIndex(const uchar *cmap, int cmapSize, uint
                     if (!qSafeFromBigEndian(cmap + 12 * middle + 8, end, &index))
                         return 0;
 
-                    return index + unicode - startCharCode;
+                    // Sanity check: No truetype glyph index is >= 0xffff currently, so any value
+                    // above this could result in undefined behavior later.
+                    return std::clamp(index + unicode - startCharCode, quint32(0), quint32(0xffff));
                 }
                 left = middle + 1;
             }
@@ -2084,7 +2087,7 @@ glyph_t QFontEngineMulti::glyphIndex(uint ucs4) const
     if (glyph == 0 && !isIgnorableChar(ucs4)) {
         if (!m_fallbackFamiliesQueried)
             const_cast<QFontEngineMulti *>(this)->ensureFallbackFamiliesQueried();
-        for (int x = 1, n = qMin(m_engines.size(), 256); x < n; ++x) {
+        for (int x = 1, n = qMin(m_engines.size(), maximumEngineCount()); x < n; ++x) {
             QFontEngine *engine = m_engines.at(x);
             if (!engine) {
                 if (!shouldLoadFontEngineForCharacter(x, ucs4))
@@ -2151,7 +2154,7 @@ int QFontEngineMulti::stringToCMap(const QChar *str, int len,
 
         int maxGlyphCount = 0;
         uchar engineIndex = 0;
-        for (int x = 1, n = qMin(m_engines.size(), 256); x < n; ++x) {
+        for (int x = 1, n = qMin(m_engines.size(), maximumEngineCount()); x < n; ++x) {
             int numGlyphs = len;
             const_cast<QFontEngineMulti *>(this)->ensureEngineAt(x);
             maxGlyphCount = engine(x)->stringToCMap(str, len, &tempLayout, &numGlyphs, flags);
@@ -2227,7 +2230,7 @@ int QFontEngineMulti::stringToCMap(const QChar *str, int len,
 
             if (!m_fallbackFamiliesQueried)
                 const_cast<QFontEngineMulti *>(this)->ensureFallbackFamiliesQueried();
-            for (int x = contextFontMerging ? 0 : 1, n = qMin(m_engines.size(), 256); x < n; ++x) {
+            for (int x = contextFontMerging ? 0 : 1, n = qMin(m_engines.size(), maximumEngineCount()); x < n; ++x) {
                 QFontEngine *engine = m_engines.at(x);
                 if (!engine) {
                     if (!shouldLoadFontEngineForCharacter(x, ucs4)) {

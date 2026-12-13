@@ -79,7 +79,7 @@ void tst_QTimeZoneBackend::isValidId_data()
     TESTSET("good hyphen", "hy-phen", true);
 
     TESTSET("valid char _", "_", true);
-    TESTSET("valid char .", ".", true);
+    TESTSET("valid char .", ".", false);
     TESTSET("valid char :", ":", true);
     TESTSET("valid char +", "+", true);
     TESTSET("valid char A", "A", true);
@@ -95,6 +95,7 @@ void tst_QTimeZoneBackend::isValidId_data()
     TESTSET("valid pair .z", ".z", true);
     TESTSET("valid pair _z", "_z", true);
     TESTSET("invalid pair -z", "-z", false);
+    TESTSET("invalid pair ..", "..", false);
 
     TESTSET("valid triple a/z", "a/z", true);
     TESTSET("valid triple a.z", "a.z", true);
@@ -103,6 +104,7 @@ void tst_QTimeZoneBackend::isValidId_data()
     TESTSET("invalid triple a z", "a z", false);
     TESTSET("invalid triple a\\z", "a\\z", false);
     TESTSET("invalid triple a,z", "a,z", false);
+    TESTSET("invalid triple ...", "...", false);
 
     TESTSET("invalid space", " ", false);
     TESTSET("invalid char ^", "^", false);
@@ -135,6 +137,8 @@ void tst_QTimeZoneBackend::isValidId_data()
     QTest::newRow("a,z alone") << QByteArray("a,z") << false;
     QTest::newRow("/z alone") << QByteArray("/z") << false;
     QTest::newRow("-z alone") << QByteArray("-z") << false;
+    QTest::newRow("dot-dot path") << QByteArray("../../../etc/passwd") << false;
+    QTest::newRow("dot-dot mid path") << QByteArray("Europe/../../etc/shadow") << false;
 #if (defined(Q_OS_ANDROID) || QT_CONFIG(icu)) && !QT_CONFIG(timezone_tzdb)
     QTest::newRow("long alone") << QByteArray("12345678901234567") << true;
     QTest::newRow("over-long alone") << QByteArray("123456789012345678") << false;
@@ -259,9 +263,11 @@ void tst_QTimeZoneBackend::roundtripDisplayNames()
                      << "via" << name;
         });
         QCOMPARE(match.nameLength, name.size());
-        report.dismiss();
+        if (zone.isUtcOrFixedOffset()) {
+            QVERIFY(match.offset);
+            QCOMPARE(*match.offset, zone.fixedSecondsAheadOfUtc());
 #if 0
-        if (match.ianaId != zone.id()) {
+        } else if (match.ianaId != zone.id()) {
             const QTimeZone found = QTimeZone(match.ianaId);
             if (QTimeZonePrivate::extractPrivate(found)->offsetFromUtc(when)
                 != QTimeZonePrivate::extractPrivate(zone)->offsetFromUtc(when)) {
@@ -277,8 +283,9 @@ void tst_QTimeZoneBackend::roundtripDisplayNames()
                 // There are also some absurdly over-generic names, that lead to
                 // ambiguities, e.g. "heure : West"
             }
-        }
 #endif // Debug code
+        }
+        report.dismiss();
     } else if (type != QTimeZone::DaylightTime) { /* Zones with no DST have no DST-name */
         qDebug("Empty display name");
     }
@@ -552,6 +559,31 @@ void tst_QTimeZoneBackend::tzTest()
     QTimeZone withTimeOfDay("EST5EDT,M3.2.0/2,M11.1.0/2");
     QVERIFY(withTimeOfDay.isValid());
     QVERIFY(withTimeOfDay.hasDaylightTime());
+
+    // An unterminated '<' must be rejected (QTBUG-149959):
+    QTimeZone unterminatedDstName("<ABC>5<DEF,M3.2.0,M11.1.0");
+    QVERIFY(!unterminatedDstName.isValid());
+    QTimeZone unterminatedName("<ABC");
+    QVERIFY(!unterminatedName.isValid());
+    QTimeZone loneOpenBracket("<");
+    QVERIFY(!loneOpenBracket.isValid());
+
+    // A quoted name is limited to what POSIX allows (QTBUG-149958):
+    QTimeZone newlineInName("<AB\nC>5");
+    QVERIFY(!newlineInName.isValid());
+    QTimeZone tabInName("<AB\tC>5");
+    QVERIFY(!tabInName.isValid());
+    QTimeZone escapeInName("<AB\x1b" "C>5");
+    QVERIFY(!escapeInName.isValid());
+    QTimeZone spaceInName("<AB C>5");
+    QVERIFY(!spaceInName.isValid());
+    QTimeZone nulInName(QByteArray("<AB\0C>5", 7));
+    QVERIFY(!nulInName.isValid());
+
+    // Properly quoted names keep working:
+    QTimeZone quotedNames("<ABC>5<DEF>4,M3.2.0,M11.1.0");
+    QVERIFY(quotedNames.isValid());
+    QVERIFY(quotedNames.hasDaylightTime());
 
     // Test display names by type, either ICU or abbreviation only
     QLocale enUS(u"en_US");

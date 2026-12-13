@@ -62,6 +62,7 @@ private slots:
     void appendExtended();
     void nullTerminated();
     void appendEmptyNull();
+    void assign_data();
     void assign();
     void assignShared();
     void assignUsesPrependBuffer();
@@ -115,6 +116,7 @@ private slots:
     void compareCharStar_data();
     void compareCharStar();
 
+    void constructorTooLarge();
     void repeatedSignature() const;
     void repeated() const;
     void repeated_data() const;
@@ -1050,48 +1052,82 @@ void tst_QByteArray::appendEmptyNull()
     QVERIFY(!r.isNull());
 }
 
+void tst_QByteArray::assign_data()
+{
+    QTest::addColumn<QByteArray>("prototype");
+    QTest::newRow("null") << QByteArray();
+    QTest::newRow("empty") << QByteArray("");
+    QTest::newRow("regular") << QByteArray("A");
+
+    QByteArray capacityReserved = "B";
+    capacityReserved.reserve(240);
+    QTest::newRow("capacity-preserved") << capacityReserved;
+
+    const QByteArray rawempty = ""_ba;
+    Q_ASSERT(!rawempty.data_ptr().isMutable());
+    QTest::newRow("raw-empty") << rawempty;
+
+    const QByteArray raw = "C"_ba;
+    Q_ASSERT(!raw.data_ptr().isMutable());
+    QTest::newRow("raw-non-mepty") << raw;
+}
+
 void tst_QByteArray::assign()
 {
+    QFETCH(const QByteArray, prototype);
+    QByteArray ba;
+
     // QByteArray &assign(QByteArrayView)
     {
-        QByteArray ba;
+        ba = prototype;
         QByteArray test("data");
         QCOMPARE(ba.assign(test), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "data\0data";
+        ba = prototype;
         QCOMPARE(ba.assign(test), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "data\0data"_ba;
+        ba = prototype;
         QCOMPARE(ba.assign(test), test);
         QCOMPARE(ba.size(), test.size());
     }
     // QByteArray &assign(qsizetype, char);
     {
-        QByteArray ba;
+        ba = prototype;
         QByteArray test("ddd");
         QCOMPARE(ba.assign(3, 'd'), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "xx";
+        ba = prototype;
         QCOMPARE(ba.assign(20, 'd').assign(2, 'x'), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "ddddd";
+        ba = prototype;
         QCOMPARE(ba.assign(0, 'x').assign(5, 'd'), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "\0\0\0"_ba;
+        ba = prototype;
         QCOMPARE(ba.assign(0, 'x').assign(3, '\0'), test);
         QCOMPARE(ba.size(), test.size());
     }
     // QByteArray &assign(InputIterator, InputIterator)
     {
-        QByteArray ba;
         QByteArrayView test;
 
         QList<char> l = {'\0', 'T', 'E', 'S', 'T'};
 
+        ba = prototype;
         ba.assign(l.begin(), l.begin());
         QVERIFY(ba.isEmpty());
         QCOMPARE(*ba.constData(), '\0');
 
+        ba = prototype;
         ba.assign(l.begin(), l.end());
         test = "\0TEST"_ba;
         QCOMPARE(ba, test);
@@ -1099,39 +1135,49 @@ void tst_QByteArray::assign()
 
         const std::byte bytes[] = {std::byte('T'), std::byte(0), std::byte('S'), std::byte('T')};
         test = QByteArrayView::fromArray(bytes);
+        ba = prototype;
         QCOMPARE(ba.assign(test.begin(), test.end()), test);
         QCOMPARE(ba.size(), test.size());
 
         std::stringstream ss;
+        ba = prototype;
+        ba.assign(std::istream_iterator<char>{ss}, std::istream_iterator<char>{});
+
+        ss.clear();
         ss << "T " << '\0' << ' ' << "S " << "T ";
+        ba = prototype;
         ba.assign(std::istream_iterator<char>{ss}, std::istream_iterator<char>{});
         test = "T\0ST"_ba;
         QCOMPARE(ba, test);
         QCOMPARE(ba.size(), test.size());
-
-        ba.assign(l.begin(), l.begin());
-        QVERIFY(ba.isEmpty());
-        QCOMPARE(*ba.constData(), '\0');
     }
     // Test chaining
     {
-        QByteArray ba;
         QByteArray test("TTTTT");
         char arr[] = {'T', 'E', 'S', 'T'};
+        ba = prototype;
         ba.assign(std::begin(arr), std::end(arr)).assign({"Hello World!"}).assign(5, 'T');
         QCOMPARE(ba, test);
         QCOMPARE(ba.size(), test.size());
+
         test = "DATA";
+        ba = prototype;
         QCOMPARE(ba.assign(300, 'T').assign({"DATA"}), test);
         QCOMPARE(ba.size(), test.size());
+
         test = QByteArray(arr, q20::ssize(arr));
+        ba = prototype;
         QCOMPARE(ba.assign(10, 'c').assign(std::begin(arr), std::end(arr)), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "TTT";
+        ba = prototype;
         QCOMPARE(ba.assign("data").assign(QByteArrayView::fromArray(
                          {std::byte('T'), std::byte('T'), std::byte('T')})), test);
         QCOMPARE(ba.size(), test.size());
+
         test = "\0data";
+        ba = prototype;
         QCOMPARE(ba.assign("data").assign("\0data"), test);
         QCOMPARE(ba.size(), test.size());
     }
@@ -2699,6 +2745,15 @@ void tst_QByteArray::compareCharStar()
     QCOMPARE(str2 != str1, !isEqual);
 }
 
+void tst_QByteArray::constructorTooLarge()
+{
+    // The (final) allocation size doesn't fit qsizetype, so allocation fails
+    // deterministically, without calling malloc():
+    constexpr auto tooLarge = QByteArray::maxSize() + 1;
+    QVERIFY_THROWS_EXCEPTION(std::bad_alloc, QByteArray s(tooLarge, 'x'));
+    QVERIFY_THROWS_EXCEPTION(std::bad_alloc, QByteArray s(tooLarge, Qt::Uninitialized));
+}
+
 void tst_QByteArray::repeatedSignature() const
 {
     /* repated() should be a const member. */
@@ -2708,84 +2763,125 @@ void tst_QByteArray::repeatedSignature() const
 
 void tst_QByteArray::repeated() const
 {
+    using S = QByteArray::size_type;
     QFETCH(QByteArray, string);
     QFETCH(QByteArray, expected);
-    QFETCH(int, count);
+    QFETCH(const bool, throws);
+    QFETCH(const S, count);
 
-    QCOMPARE(string.repeated(count), expected);
+    auto test = [&] {
+        QCOMPARE(string.repeated(count), expected);
+    };
+    if (throws)
+        QVERIFY_THROWS_EXCEPTION(std::bad_alloc, test());
+    else
+        test();
 }
 
 void tst_QByteArray::repeated_data() const
 {
+    using S = QByteArray::size_type;
     QTest::addColumn<QByteArray>("string" );
     QTest::addColumn<QByteArray>("expected" );
-    QTest::addColumn<int>("count" );
+    QTest::addColumn<bool>("throws");
+    QTest::addColumn<S>("count" );
+
+    constexpr bool DoesNotThrow = false;
+    constexpr bool Throws = true;
 
     /* Empty strings. */
     QTest::newRow("data1")
         << QByteArray()
         << QByteArray()
-        << 0;
+        << DoesNotThrow
+        << S{0};
 
     QTest::newRow("data2")
         << QByteArray()
         << QByteArray()
-        << -1004;
+        << DoesNotThrow
+        << S{-1004};
 
     QTest::newRow("data3")
         << QByteArray()
         << QByteArray()
-        << 1;
+        << DoesNotThrow
+        << S{1};
 
     QTest::newRow("data4")
         << QByteArray()
         << QByteArray()
-        << 5;
+        << DoesNotThrow
+        << S{5};
 
     /* On simple string. */
     QTest::newRow("data5")
         << QByteArray("abc")
         << QByteArray()
-        << -1004;
+        << DoesNotThrow
+        << S{-1004};
 
     QTest::newRow("data6")
         << QByteArray("abc")
         << QByteArray()
-        << -1;
+        << DoesNotThrow
+        << S{-1};
 
     QTest::newRow("data7")
         << QByteArray("abc")
         << QByteArray()
-        << 0;
+        << DoesNotThrow
+        << S{0};
 
     QTest::newRow("data8")
         << QByteArray("abc")
         << QByteArray("abc")
-        << 1;
+        << DoesNotThrow
+        << S{1};
 
     QTest::newRow("data9")
         << QByteArray(("abc"))
         << QByteArray(("abcabc"))
-        << 2;
+        << DoesNotThrow
+        << S{2};
 
     QTest::newRow("data10")
         << QByteArray(("abc"))
         << QByteArray(("abcabcabc"))
-        << 3;
+        << DoesNotThrow
+        << S{3};
 
     QTest::newRow("data11")
         << QByteArray(("abc"))
         << QByteArray(("abcabcabcabc"))
-        << 4;
+        << DoesNotThrow
+        << S{4};
 
     QTest::newRow("static not null terminated")
         << QByteArray(staticNotNullTerminated)
         << QByteArray("datadatadatadata")
-        << 4;
+        << DoesNotThrow
+        << S{4};
+
     QTest::newRow("static standard")
         << QByteArray(staticStandard)
         << QByteArray("datadatadatadata")
-        << 4;
+        << DoesNotThrow
+        << S{4};
+
+    // size() * times overflows:
+    QTest::newRow("overflow-in-mul")
+        << QByteArray(1024, 'a')
+        << QByteArray() // not checked
+        << Throws
+        << (std::numeric_limits<S>::max)() / 2;
+
+    // size() * times doesn't overflow, but can't alloc this much memory:
+    QTest::newRow("oversized-alloc")
+        << QByteArray(2, 'a')
+        << QByteArray() // not checked
+        << Throws
+        << (std::numeric_limits<S>::max)() / 2;
 }
 
 void tst_QByteArray::byteRefDetaching() const

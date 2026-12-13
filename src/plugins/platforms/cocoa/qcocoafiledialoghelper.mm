@@ -384,8 +384,13 @@ typedef QSharedPointer<QFileDialogOptions> SharedPointerFileDialogOptions;
         return;
     const QString selection = m_nameFilterDropDownList.value([m_popupButton indexOfSelectedItem]);
     m_selectedNameFilter = [self findStrippedFilterWithVisualFilterName:selection];
-    [m_panel validateVisibleColumns];
-    [self updateProperties];
+
+    // Don't touch the panel if it's not shown, as its remote view service
+    // may already be invalidated (see QCocoaFileDialogHelper::setDirectory).
+    if (m_panel.visible) {
+        [m_panel validateVisibleColumns];
+        [self updateProperties];
+    }
 
     const QStringList filters = m_options->nameFilters();
     const int menuIndex = m_popupButton.indexOfSelectedItem;
@@ -639,7 +644,12 @@ void QCocoaFileDialogHelper::setDirectory(const QUrl &directory)
 {
     m_directory = directory;
 
-    if (m_delegate)
+    // Only update the panel if it's currently shown. A previously closed
+    // panel is kept alive (for selectedFiles), but its remote view service
+    // may already be invalidated, in which case AppKit throws an
+    // NSInternalInconsistencyException. The next show() creates a new
+    // panel that picks up m_directory anyway.
+    if (m_delegate && m_delegate->m_panel.visible)
         m_delegate->m_panel.directoryURL = [NSURL fileURLWithPath:directory.toLocalFile().toNSString()];
 }
 
@@ -665,13 +675,18 @@ void QCocoaFileDialogHelper::panelDirectoryDidChange(NSString *path)
 
 void QCocoaFileDialogHelper::selectFile(const QUrl &filename)
 {
+    // Non-local URLs result in an empty path below, which would then
+    // resolve to the parent of the current directory.
+    if (!isSupportedUrl(filename))
+        return;
+
     QString filePath = filename.toLocalFile();
     if (QDir::isRelativePath(filePath))
         filePath = QFileInfo(directory().toLocalFile(), filePath).filePath();
 
     // There seems to no way to select a file once the dialog is running.
     // So do the next best thing, set the file's directory:
-    setDirectory(QFileInfo(filePath).absolutePath());
+    setDirectory(QUrl::fromLocalFile(QFileInfo(filePath).absolutePath()));
 }
 
 QList<QUrl> QCocoaFileDialogHelper::selectedFiles() const
@@ -683,7 +698,9 @@ QList<QUrl> QCocoaFileDialogHelper::selectedFiles() const
 
 void QCocoaFileDialogHelper::setFilter()
 {
-    if (!m_delegate)
+    // Don't touch the panel if it's not shown (see setDirectory). The next
+    // show() creates a new panel that picks up the current options anyway.
+    if (!m_delegate || !m_delegate->m_panel.visible)
         return;
 
     [m_delegate updateProperties];

@@ -3,10 +3,12 @@
 
 #include <QTest>
 
+#include <QtCore/qfile.h>
 #include <QtCore/qscopeguard.h>
 #include <QtGui/qfont.h>
 #include <QtGui/qfontdatabase.h>
 #include <QtGui/qfontinfo.h>
+#include <QtGui/qrawfont.h>
 #include <QtGui/private/qfont_p.h>
 #include <QtGui/private/qfontengine_p.h>
 
@@ -74,6 +76,8 @@ private slots:
 
 #if !defined(QFONTENGINE_BENCHMARK)
     void glyphSizeLimit();
+    void zeroLengthTable();
+    void truncatedFontCollection();
 #endif
 
 private:
@@ -351,6 +355,53 @@ void tst_QFontEngine::glyphSizeLimit()
     QVERIFY(fontEngine->alphaMapForGlyph(normalGlyph, largeScale).isNull());
     QVERIFY(fontEngine->alphaMapForGlyph(normalGlyph, QFixedPoint(), largeScale).isNull());
     QVERIFY(fontEngine->alphaRGBMapForGlyph(normalGlyph, QFixedPoint(), largeScale).isNull());
+}
+
+void tst_QFontEngine::zeroLengthTable()
+{
+    // testfont_zerolengthtable.ttf is a copy of test.ttf with an added custom
+    // "foo " table which has a length of zero in the table directory. The
+    // font is otherwise valid (correct table checksums and checkSumAdjustment).
+    // Retrieving the zero-length table should be treated the same as
+    // retrieving a non-existent table, and must not trigger an assert.
+    QFile file(QFINDTESTDATA("testfont_zerolengthtable.ttf"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray fontData = file.readAll();
+
+    QRawFont rawFont;
+    rawFont.loadFromData(fontData, 12.0, QFont::PreferDefaultHinting);
+    QVERIFY(rawFont.isValid());
+
+    // Valid tables are unaffected
+    QVERIFY(!rawFont.fontTable(QFont::Tag("cmap")).isEmpty());
+
+    // Retrieving the zero-length table returns no data (and does not assert)
+    QVERIFY(rawFont.fontTable(QFont::Tag("foo ")).isEmpty());
+}
+
+void tst_QFontEngine::truncatedFontCollection()
+{
+    // A TrueType collection header which claims to contain one font, but where
+    // the data ends after the first byte of the font's 32-bit offset. Reading
+    // the offset must not go out of bounds (QTBUG-151682). The data is placed
+    // in a buffer of the exact size, without a null terminator, so that the
+    // out-of-bounds read is caught by address sanitizer.
+    static constexpr char ttcData[] = {
+        't', 't', 'c', 'f', // TTCTag
+        0, 1, 0, 0,         // Version 1.0
+        0, 0, 0, 1,         // numFonts
+        0,                  // First byte of tableDirectoryOffsets[0]
+    };
+    const auto buffer = std::make_unique<char[]>(sizeof(ttcData));
+    memcpy(buffer.get(), ttcData, sizeof(ttcData));
+    const QByteArray fontData = QByteArray::fromRawData(buffer.get(), sizeof(ttcData));
+
+    const int fontId = QFontDatabase::addApplicationFontFromData(fontData);
+    const auto cleanup = qScopeGuard([&] {
+        if (fontId >= 0)
+            QFontDatabase::removeApplicationFont(fontId);
+    });
+    QCOMPARE(fontId, -1);
 }
 
 #endif // !define(QFONTENGINE_BENCHMARK)

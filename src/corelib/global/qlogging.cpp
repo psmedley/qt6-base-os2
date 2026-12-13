@@ -92,7 +92,6 @@ extern char *__progname;
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <processthreadsapi.h>
-#include "qfunctionpointer.h"
 #endif
 
 QT_BEGIN_NAMESPACE
@@ -222,22 +221,10 @@ static bool qt_append_thread_name_to(QString &message)
     return false;
 }
 #elif defined(Q_OS_WIN)
-typedef HRESULT (WINAPI *GetThreadDescriptionFunc)(HANDLE, PWSTR *);
 static bool qt_append_thread_name_to(QString &message)
 {
-    // Once MinGW 12.0 is required for Qt, we can call GetThreadDescription directly
-    // instead of this runtime resolve:
-    static GetThreadDescriptionFunc pGetThreadDescription = []() -> GetThreadDescriptionFunc {
-        HMODULE hKernel = GetModuleHandleW(L"kernel32.dll");
-        if (!hKernel)
-            return nullptr;
-        auto funcPtr = reinterpret_cast<QFunctionPointer>(GetProcAddress(hKernel, "GetThreadDescription"));
-        return reinterpret_cast<GetThreadDescriptionFunc>(funcPtr);
-    } ();
-    if (!pGetThreadDescription)
-        return false; // Not available on this system
     PWSTR description = nullptr;
-    HRESULT hr = pGetThreadDescription(GetCurrentThread(), &description);
+    HRESULT hr = GetThreadDescription(GetCurrentThread(), &description);
     std::unique_ptr<WCHAR, decltype(&LocalFree)> descriptionOwner(description, &LocalFree);
     if (SUCCEEDED(hr)) {
         QStringView threadName(description);
@@ -2109,16 +2096,14 @@ static void stderr_message_handler(QtMsgType type, const QMessageLogContext &con
     fflush(stderr);
 }
 
-namespace {
-struct SystemMessageSink
+static constexpr auto systemMessageSink()
 {
-    using Fn = bool(QtMsgType, const QMessageLogContext &, const QString &);
-    Fn *sink;
-    bool messageIsUnformatted = false;
-};
-}
-
-static constexpr SystemMessageSink systemMessageSink = {
+    struct R {
+        using Fn = bool(QtMsgType, const QMessageLogContext &, const QString &);
+        Fn *sink;
+        bool messageIsUnformatted = false;
+    };
+    return R{
 #if defined(Q_OS_WIN)
         win_message_handler
 #elif QT_CONFIG(slog2)
@@ -2138,15 +2123,16 @@ static constexpr SystemMessageSink systemMessageSink = {
 #else
         nullptr
 #endif
-};
+    };
+}
 
 static void preformattedMessageHandler(QtMsgType type, const QMessageLogContext &context,
                                        const QString &formattedMessage)
 {
-    if (!systemMessageSink.messageIsUnformatted) {
+    if (!systemMessageSink().messageIsUnformatted) {
 QT_WARNING_PUSH
 QT_WARNING_DISABLE_GCC("-Waddress") // "the address of ~~ will never be NULL
-        if (systemMessageSink.sink && systemMessageSink.sink(type, context, formattedMessage))
+        if (systemMessageSink().sink && systemMessageSink().sink(type, context, formattedMessage))
             return;
 QT_WARNING_POP
     }
@@ -2164,8 +2150,8 @@ static void qDefaultMessageHandler(QtMsgType type, const QMessageLogContext &con
     // optionally formatting the message if the latter, and returns true if the sink
     // handled stderr output as well, which will shortcut our default stderr output.
 
-    if (systemMessageSink.messageIsUnformatted) {
-        if (systemMessageSink.sink(type, context, message))
+    if (systemMessageSink().messageIsUnformatted) {
+        if (systemMessageSink().sink(type, context, message))
             return;
     }
 

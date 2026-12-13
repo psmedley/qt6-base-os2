@@ -869,6 +869,12 @@ void QAbstractItemView::setSelectionModel(QItemSelectionModel *selectionModel)
 /*!
     Returns the current selection model.
 
+    The view creates its selection model when you call setModel(), so this
+    function returns \nullptr until a model has been set. Each call to
+    setModel() with a different model replaces the selection model with a
+    new one. Connect to the selection model's signals after calling
+    setModel(), and reconnect whenever you set a different model.
+
     \sa setSelectionModel(), selectedIndexes()
 */
 QItemSelectionModel* QAbstractItemView::selectionModel() const
@@ -2680,6 +2686,12 @@ QAbstractItemView::DropIndicatorPosition QAbstractItemView::dropIndicatorPositio
     This convenience function returns a list of all selected and
     non-hidden item indexes in the view. The list contains no
     duplicates, and is not sorted.
+
+    The view calls this function to decide which items operations such as
+    drag and drop act on, and view classes reimplement it to leave out
+    indexes they don't display, such as hidden rows and columns. To get the
+    complete selection from outside the view, including hidden items, call
+    QItemSelectionModel::selectedIndexes() on the view's selectionModel().
 
     \sa QItemSelectionModel::selectedIndexes()
 */

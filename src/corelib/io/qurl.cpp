@@ -80,7 +80,7 @@
     from freedesktop.org, provided that the locale encodes file names using
     UTF-8 (required by IDN).
 
-    \section2 Relative URLs vs Relative Paths
+    \section1 Relative URLs vs Relative Paths
 
     Calling isRelative() will return whether or not the URL is relative.
     A relative URL has no \l {scheme}. For example:
@@ -96,7 +96,7 @@
     which returns an absolute URL. isParentOf() is used for determining whether
     one URL is a parent of another.
 
-    \section2 Error checking
+    \section1 Error checking
 
     QUrl is capable of detecting many errors in URLs while parsing it or when
     components of the URL are set with individual setter methods (like
@@ -129,7 +129,7 @@
     QUrl is capable of recording only one error condition. If more than one
     error is found, it is undefined which error is reported.
 
-    \section2 Character Conversions
+    \section1 Character Conversions
 
     Follow these rules to avoid erroneous character conversion when
     dealing with URLs and strings:
@@ -3343,8 +3343,13 @@ static QString fromNativeSeparators(const QString &pathName)
 
     This function also accepts paths with a doubled leading slash (or
     backslash) to indicate a remote file, as in
-    "//servername/path/to/file.txt". Note that only certain platforms can
-    actually open this file using QFile::open().
+    "//servername/path/to/file.txt". The resulting URL has \c servername
+    as its host, and toLocalFile() converts it back to the same path.
+    Whether QFile::open() can open that path depends on the operating
+    system. Windows treats it as a UNC path to a file on a network share.
+    Linux and macOS treat the doubled leading slash as a single slash, so
+    QFile::open() looks for \c{/servername/path/to/file.txt} on the local
+    file system instead.
 
     An empty \a localFile leads to an empty URL (since Qt 5.4).
 
@@ -3422,14 +3427,30 @@ QUrl QUrl::fromLocalFile(const QString &localFile)
     returned will use forward slashes, even if it was originally created
     from one with backslashes.
 
+//! [local-file-meaning]
+    Here, "local file" means a path that can be accessed using QFile or the
+    operating system's file APIs; it does not imply that the file is stored
+    on the local machine. The returned path may still refer to a networked
+    file, for example one reached over SMB or a mounted NFS share.
+//! [local-file-meaning]
+
     If this URL contains a non-empty hostname, it will be encoded in the
     returned value in the form found on SMB networks (for example,
     "//servername/path/to/file.txt").
 
     \snippet code/src_corelib_io_qurl.cpp 20
 
+    This function fully decodes the percent-encoded path, so it is lossy:
+    two distinct URLs may map to the same local file, and passing the result
+    to fromLocalFile() is not guaranteed to reproduce this URL. The returned
+    string may also contain embedded NUL characters if the path did.
+
     Note: if the path component of this URL contains a non-UTF-8 binary
     sequence (such as %80), the behaviour of this function is undefined.
+
+    For these reasons, any verification or authorization decision about the
+    file being accessed must be made using the string returned by this
+    function, not path() or toString().
 
     \sa fromLocalFile(), isLocalFile()
 */
@@ -3450,6 +3471,8 @@ QString QUrl::toLocalFile() const
     Note that this function considers URLs with hostnames to be local file
     paths, even if the eventual file path cannot be opened with
     QFile::open().
+
+    \include qurl.cpp local-file-meaning
 
     \sa fromLocalFile(), toLocalFile()
 */

@@ -68,9 +68,9 @@ static bool ft_getSfntTable(void *user_data, uint tag, uchar *buffer, uint *leng
     bool result = false;
     if (FT_IS_SFNT(face)) {
         FT_ULong len = *length;
-        result = FT_Load_Sfnt_Table(face, tag, 0, buffer, &len) == FT_Err_Ok;
+        result = FT_Load_Sfnt_Table(face, tag, 0, buffer, &len) == FT_Err_Ok
+                 && len > 0;
         *length = len;
-        Q_ASSERT(!result || int(*length) > 0);
     }
 
     return result;
@@ -187,7 +187,7 @@ int QFreetypeFace::getPointInOutline(glyph_t glyph, int flags, quint32 point, QF
     if (!(*nPoints))
         return Err_Ok;
 
-    if (point > *nPoints)
+    if (point >= *nPoints)
         return Err_Invalid_SubTable;
 
     *xpos = QFixed::fromFixed(face->glyph->outline.points[point].x);
@@ -583,8 +583,9 @@ void QFreetypeFace::computeSize(const QFontDef &fontDef, int *xsize, int *ysize,
         // According to freetype documentation we must use FT_Select_Size
         // to make sure we can select the desired bitmap strike index
         if (FT_Select_Size(face, best) == 0) {
-            if (isScalableBitmap())
-                *scalableBitmapScaleFactor = QFixed::fromReal((qreal)fontDef.pixelSize / face->available_sizes[best].height);
+            const auto bestHeight = face->available_sizes[best].height;
+            if (isScalableBitmap() && bestHeight != 0)
+                *scalableBitmapScaleFactor = QFixed::fromReal((qreal)fontDef.pixelSize / bestHeight);
             *xsize = face->available_sizes[best].x_ppem;
             *ysize = face->available_sizes[best].y_ppem;
         } else {
@@ -2936,7 +2937,7 @@ int QFontEngineFT::glyphCount() const
     int count = 0;
     FT_Face face = lockFace();
     if (face) {
-        count = face->num_glyphs;
+        count = int(std::clamp(face->num_glyphs, FT_Long(0), FT_Long(INT_MAX)));
         unlockFace();
     }
     return count;

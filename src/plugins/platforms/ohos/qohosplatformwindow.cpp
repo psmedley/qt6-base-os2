@@ -6,6 +6,7 @@
 #include <QtCore/private/qohoslogger_p.h>
 #include <QtCore/qpointer.h>
 #include <QtGui/private/qguiapplication_p.h>
+#include <QtGui/private/qhighdpiscaling_p.h>
 #include <QtGui/private/qohoswindowhints_p.h>
 #include <QtGui/private/qwindow_p.h>
 #include <algorithm>
@@ -243,13 +244,25 @@ std::optional<double> QOhosPlatformWindow::windowId() const
     auto internalId = internalWindowId();
     auto jsWinId = QWindowProxyRegistry::instance().tryMapInternalWindowIdToJsWindowId(internalId);
     if (!jsWinId.has_value())
-        return {};
+        return std::nullopt;
 
     qOhosPrintfInfo(
         "PlatformWindow WIID: %s is returning JsWindowId: %f to the user",
         qPrintable(internalId.toString()), jsWinId.value().value());
 
     return jsWinId.value().value();
+}
+
+QHarmonyJsObjectRef QOhosPlatformWindow::ability() const
+{
+    auto *view = ownedViewOrNull();
+    return view ? view->abilityObjectRef() : QHarmonyJsObjectRef();
+}
+
+QHarmonyJsObjectRef QOhosPlatformWindow::jsWindow() const
+{
+    auto *view = ownedViewOrNull();
+    return view ? view->jsWindowObjectRef() : QHarmonyJsObjectRef();
 }
 
 bool QOhosPlatformWindow::shouldDisplayAsOhosWindow() const
@@ -435,6 +448,13 @@ void QOhosPlatformWindow::requestActivateWindow()
         view->requestActivate();
 }
 
+void QOhosPlatformWindow::resetRefusedMaximizeState()
+{
+    const auto refusedState = m_windowState;
+    m_windowState &= ~(Qt::WindowMaximized | Qt::WindowFullScreen);
+    QWindowSystemInterface::handleWindowStateChanged(window(), m_windowState, refusedState);
+}
+
 void QOhosPlatformWindow::setWindowMarginsFromOhos(const QMargins &margins)
 {
     bool marginsChanged = !m_optFrameMargins || *m_optFrameMargins != margins;
@@ -468,6 +488,12 @@ void QOhosPlatformWindow::setSafeAreaMarginsFromOhos(const QMargins &margins)
 void QOhosPlatformWindow::setExposedFromOhos(bool exposed)
 {
     m_exposed = exposed;
+
+    if (exposed && !m_optLastReportedWindowSize) {
+        m_optLastReportedWindowSize = geometry().size();
+        QWindowSystemInterface::handleGeometryChange(window(), geometry());
+    }
+
     sendExposeUpdate();
 }
 
@@ -613,10 +639,17 @@ void QOhosPlatformWindow::setDisplayIdFromOhos(std::optional<QOhosDisplayInfo::J
 void QOhosPlatformWindow::setWindowGeometryFromOhos(const QRect &nativeWindowDrawGeometry)
 {
     qCDebug(QtForOhos) << "window:" << window() << "geometry change to:" << nativeWindowDrawGeometry;
+    m_optLastReportedWindowSize = nativeWindowDrawGeometry.size();
     QWindowSystemInterface::handleGeometryChange(window(), nativeWindowDrawGeometry);
 
-    if (isExposed())
+    if (isExposed() && window()->isVisible())
         sendExposeUpdate();
+}
+
+QSize QOhosPlatformWindow::lastReportedWindowSize() const
+{
+    return m_optLastReportedWindowSize.value_or(
+        QHighDpi::toNativeWindowGeometry(qt_window_private(window())->geometry, window()).size());
 }
 
 void QOhosPlatformWindow::notifyWindowDestroyedFromOhos()
@@ -701,6 +734,11 @@ bool QOhosPlatformWindow::windowEvent(QEvent *event)
         m_propertiesStore.notifyPropertyWrite(propertyName);
         break;
     }
+    case QEvent::Leave:
+    case QEvent::WindowUnblocked:
+        if (auto *inputMethodEventHandler = QOhosPlatformIntegration::instance()->inputMethodEventHandler())
+            inputMethodEventHandler->forgetEnteredWindow(window());
+        break;
     default: break;
     }
 

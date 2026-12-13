@@ -159,7 +159,7 @@ static constexpr QCssKnownValue properties[] = {
     { "padding-top", PaddingTop },
     { "page-break-after", PageBreakAfter },
     { "page-break-before", PageBreakBefore },
-    { "placeholder-text-color", QtPlaceHolderTextColor },
+    { "placeholder-text-color", QtPlaceHolderText },
     { "position", Position },
     { "right", Right },
     { "selection-background-color", QtSelectionBackground },
@@ -1425,7 +1425,7 @@ bool ValueExtractor::extractPalette(QBrush *foreground,
         case QtSelectionForeground: *selectedForeground = decl.brushValue(pal); break;
         case QtSelectionBackground: *selectedBackground = decl.brushValue(pal); break;
         case QtAlternateBackground: *alternateBackground = decl.brushValue(pal); break;
-        case QtPlaceHolderTextColor: *placeHolderTextForeground = decl.brushValue(pal); break;
+        case QtPlaceHolderText: *placeHolderTextForeground = decl.brushValue(pal); break;
         case QtAccent: *accent = decl.brushValue(pal); break;
         default: continue;
         }
@@ -2214,7 +2214,7 @@ void StyleSelector::matchRule(NodePtr node, const StyleRule &rule, StyleSheetOri
                                   + (uint(origin) + depth) * 0x10000000000ULL;
             StyleRule newRule = rule;
             if (rule.selectors.size() > 1)
-                newRule.selectors.push_back(selector);
+                newRule.selectors = { selector };
 
             //We might have rules with the same weight if they came from a rule with several selectors
             weightedRules->emplace(weight, std::move(newRule));

@@ -7,11 +7,14 @@
 #include "qlockfile.h"
 #include "qlockfile_p.h"
 
-#include <QtCore/qthread.h>
 #include <QtCore/qcoreapplication.h>
 #include <QtCore/qdeadlinetimer.h>
 #include <QtCore/qdatetime.h>
 #include <QtCore/qfileinfo.h>
+#include <QtCore/private/qfilesystemengine_p.h>
+#include <QtCore/qrandom.h>
+#include <QtCore/qthread.h>
+#include <QtCore/private/quniquehandle_types_p.h>
 
 #include <qplatformdefs.h>
 
@@ -378,15 +381,22 @@ bool QLockFile::lock()
 bool QLockFile::tryLock(std::chrono::milliseconds timeout)
 {
     using namespace std::chrono_literals;
+    constexpr int Perturbation = 4096 * 1024;   // ns
     using Msec = std::chrono::milliseconds;
 
     Q_D(QLockFile);
+    QLockFilePrivate::LockFileInfo current(QLockFilePrivate::LockFileInfo::Current{});
 
+    // Don't convert \a timeout to a different duration type!
     QDeadlineTimer timer(timeout < 0ms ? Msec::max() : timeout);
 
-    Msec sleepTime = 100ms;
+    // Add a small perturbation to the sleep time, just in case two or more
+    // processes/threads are getting woken up together.
+    auto sleepTime = 100ms +
+            QRandomGenerator::global()->bounded(-Perturbation, Perturbation) * 1ns;
+
     while (true) {
-        d->lockError = d->tryLock_sys();
+        d->lockError = d->tryLock_sys(current);
         switch (d->lockError) {
         case NoError:
             d->isLocked = true;
@@ -395,21 +405,21 @@ bool QLockFile::tryLock(std::chrono::milliseconds timeout)
         case UnknownError:
             return false;
         case LockFailedError:
-            if (!d->isLocked && d->isApparentlyStale()) {
+            if (!d->isLocked && d->isApparentlyStale(current)) {
                 if (Q_UNLIKELY(QFileInfo(d->fileName).lastModified(QTimeZone::UTC) > QDateTime::currentDateTimeUtc()))
                     qInfo("QLockFile: Lock file '%ls' has a modification time in the future", qUtf16Printable(d->fileName));
                 // Stale lock from another thread/process
                 // Ensure two processes don't remove it at the same time
                 QLockFile rmlock(d->fileName + ".rmlock"_L1);
                 if (rmlock.tryLock()) {
-                    if (d->isApparentlyStale() && d->removeStaleLock())
+                    if (d->isApparentlyStale(current) && d->removeStaleLock())
                         continue;
                 }
             }
             break;
         }
 
-        auto remainingTime = std::chrono::duration_cast<Msec>(timer.remainingTimeAsDuration());
+        auto remainingTime = timer.remainingTimeAsDuration();
         if (remainingTime == 0ms)
             return false;
 
@@ -461,9 +471,10 @@ bool QLockFile::tryLock(std::chrono::milliseconds timeout)
 bool QLockFile::getLockInfo(qint64 *pid, QString *hostname, QString *appname) const
 {
     Q_D(const QLockFile);
-    QLockFilePrivate::LockFileInfo info;
-    if (!QLockFilePrivate::getLockInfo_helper(d->fileName, &info))
+    std::optional opt = QLockFilePrivate::getLockInfo_helper(d->fileName);
+    if (!opt)
         return false;
+    QLockFilePrivate::LockFileInfo &info = *opt;
     if (pid)
         *pid = info.pid;
     if (hostname)
@@ -481,26 +492,32 @@ QLockFilePrivate::QLockFilePrivate(const QString &fn)
 QLockFilePrivate::~QLockFilePrivate()
     = default;
 
-QByteArray QLockFilePrivate::lockFileContents() const
+QByteArray QLockFilePrivate::LockFileInfo::asFileContents() const
 {
     // Use operator% from the fast builder to avoid multiple memory allocations.
-    qint64 pid = QCoreApplication::applicationPid();
     return QByteArray::number(pid) % '\n'
-            % processNameByPid(pid).toUtf8() % '\n'
-            % machineName().toUtf8() % '\n'
-            % QSysInfo::machineUniqueId() % '\n'
-            % QSysInfo::bootUniqueId() % '\n';
+            % appname.toUtf8() % '\n'
+            % hostname.toUtf8() % '\n'
+            % hostid % '\n'
+            % bootid % '\n';
 }
 
-bool QLockFilePrivate::getLockInfo_helper(const QString &fileName, LockFileInfo *info)
+QLockFilePrivate::LockFileInfo::LockFileInfo(Current)
+    : pid(QCoreApplication::applicationPid()),
+      appname(processNameByPid(pid)),
+      hostname(machineName()),
+      hostid(QSysInfo::machineUniqueId()),
+      bootid(QSysInfo::bootUniqueId())
 {
-    int fd = openNewFileDescriptor(fileName);
-    if (fd < 0)
-        return false;
+}
+
+static std::optional<QLockFilePrivate::LockFileInfo> getLockInfo(int fd)
+{
+    std::optional<QLockFilePrivate::LockFileInfo> info;
     QFile reader;
     if (!reader.open(fd, QFile::ReadOnly | QFile::Text, QFile::AutoCloseHandle)) {
         QT_CLOSE(fd);
-        return false;
+        return info;
     }
 
     bool ok;
@@ -508,7 +525,7 @@ bool QLockFilePrivate::getLockInfo_helper(const QString &fileName, LockFileInfo 
     pidLine.chop(1);
     qint64 pid = pidLine.toLongLong(&ok);
     if (!ok || pid <= 0)
-        return false;
+        return info;
     QByteArray appNameLine = reader.readLine();
     appNameLine.chop(1);
     QByteArray hostNameLine = reader.readLine();
@@ -520,30 +537,51 @@ bool QLockFilePrivate::getLockInfo_helper(const QString &fileName, LockFileInfo 
     QByteArray bootId = reader.readLine();
     bootId.chop(1);
 
+    info.emplace();
     info->appname = QString::fromUtf8(appNameLine);
     info->hostname = QString::fromUtf8(hostNameLine);
     info->hostid = std::move(hostId);
     info->bootid = std::move(bootId);
     info->pid = pid;
-    return true;
+    return info;
 }
 
-bool QLockFilePrivate::isApparentlyStale() const
+std::optional<QLockFilePrivate::LockFileInfo> QLockFilePrivate::getLockInfo_helper(const QString &fileName)
 {
-    LockFileInfo info;
-    if (getLockInfo_helper(fileName, &info)) {
-        bool sameHost = info.hostname.isEmpty() || info.hostname == machineName();
+    int fd = openNewFileDescriptor(fileName);
+    return fd < 0 ? std::nullopt : getLockInfo(fd);
+}
+
+bool QLockFilePrivate::isApparentlyStale(const LockFileInfo &current) const
+{
+    QUniqueFileDescriptorHandle fd(openNewFileDescriptor(fileName));
+    if (!fd.isValid())
+        return false;           // file has disappeared (or become inaccessible)
+
+    // check the file's mtime first (cheaper)
+    using namespace std::chrono;
+    if (staleLockTime > 0ms) {
+        QFileSystemMetaData md;
+        std::ignore = QFileSystemEngine::fillMetaData(fd.get(), md);
+        const QDateTime lastMod = md.fileTime(QFile::FileModificationTime);
+        const milliseconds age{lastMod.msecsTo(QDateTime::currentDateTimeUtc())};
+        if (abs(age) > staleLockTime)
+            return true;
+    }
+
+    if (std::optional opt = getLockInfo(fd.release())) {
+        LockFileInfo &info = *opt;
+        bool sameHost = info.hostname.isEmpty() || info.hostname == current.hostname;
         if (!info.hostid.isEmpty()) {
             // Override with the host ID, if we know it.
-            QByteArray ourHostId = QSysInfo::machineUniqueId();
-            if (!ourHostId.isEmpty())
-                sameHost = (ourHostId == info.hostid);
+            if (!current.hostid.isEmpty())
+                sameHost = (current.hostid == info.hostid);
         }
 
         if (sameHost) {
             if (!info.bootid.isEmpty()) {
                 // If we've rebooted, then the lock is definitely stale.
-                if (info.bootid != QSysInfo::bootUniqueId())
+                if (info.bootid != current.bootid)
                     return true;
             }
             if (!isProcessRunning(info.pid, info.appname))
@@ -551,13 +589,9 @@ bool QLockFilePrivate::isApparentlyStale() const
         }
     }
 
-    const QDateTime lastMod = QFileInfo(fileName).lastModified(QTimeZone::UTC);
-    using namespace std::chrono;
-    const milliseconds age{lastMod.msecsTo(QDateTime::currentDateTimeUtc())};
-    return staleLockTime > 0ms && abs(age) > staleLockTime;
+    // not stale
+    return false;
 }
-
-
 
 /*!
     Attempts to forcefully remove an existing lock file.

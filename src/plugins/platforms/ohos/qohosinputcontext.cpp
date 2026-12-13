@@ -3,7 +3,6 @@
 
 #include "qohosinputcontext.h"
 #include <QtCore/private/qnapi_p.h>
-#include <qohosjsenv_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 #include <QtCore/qnamespace.h>
 #include <QtGui/private/qhighdpiscaling_p.h>
@@ -53,7 +52,7 @@ std::optional<QOhosInputContext::Direction> tryMapInputMethodDirectionToQt(::Inp
 {
     switch (direction) {
     case ::InputMethod_Direction::IME_DIRECTION_NONE:
-        return {};
+        return std::nullopt;
     case ::InputMethod_Direction::IME_DIRECTION_UP:
         return QOhosInputContext::Direction::CURSOR_UP;
     case ::InputMethod_Direction::IME_DIRECTION_DOWN:
@@ -63,7 +62,7 @@ std::optional<QOhosInputContext::Direction> tryMapInputMethodDirectionToQt(::Inp
     case ::InputMethod_Direction::IME_DIRECTION_RIGHT:
         return QOhosInputContext::Direction::CURSOR_RIGHT;
     }
-    return {};
+    return std::nullopt;
 }
 
 ::InputMethod_EnterKeyType mapQtToOhosImeEnterKeyType(Qt::EnterKeyType qtEnterKeyType)
@@ -164,9 +163,6 @@ QOhosInputContext::QOhosInputContext()
     , m_qtImEnabled(false)
     , m_qtInputMethodHints(defaultInputMethodHints)
     , m_qtEnterKeyType(defaultEnterKeyType)
-    , m_jsScopeData(
-        QtOhos::makeProxyWithJsThreadDeleter(
-            std::make_shared<JsScopeData>()))
 {
     auto __dbg = make_QCScopedDebug("QOhosInputContext::QOhosInputContext");
 
@@ -191,10 +187,14 @@ void QOhosInputContext::commit()
 {
     auto __dbg = make_QCScopedDebug("QOhosInputContext::commit");
 
-    auto preeditText = std::exchange(m_pendingPreeditText, {});
+    const QString phrase = std::exchange(m_pendingPreeditText, {});
+    const auto replaceRange = std::exchange(m_previewReplaceRange, {});
+
+    if (phrase.isEmpty())
+        return;
 
     QInputMethodEvent event;
-    event.setCommitString(preeditText);
+    event.setCommitString(phrase, replaceRange.from, replaceRange.length);
     sendFocusObjectInputMethodEvent(&event);
 }
 
@@ -346,9 +346,9 @@ bool QOhosInputContext::attachToInputMethodController()
             m_inputContext.sendInsertedTextToQt(std::move(text));
         }
 
-        void onInsertPreviewText(std::string previewText) override
+        void onInsertPreviewText(std::string previewText, int start, int end) override
         {
-            m_inputContext.sendInsertedPreviewTextToQt(std::move(previewText));
+            m_inputContext.sendInsertedPreviewTextToQt(std::move(previewText), start, end);
         }
 
         void onFinishPreviewText() override
@@ -598,13 +598,14 @@ void QOhosInputContext::sendInsertedTextToQt(const std::string &textToInsert)
     }
 
     m_pendingPreeditText.clear();
+    m_previewReplaceRange = {};
 
     QInputMethodEvent event;
     event.setCommitString(QString::fromStdString(textToInsert));
     sendFocusObjectInputMethodEvent(&event);
 }
 
-void QOhosInputContext::sendInsertedPreviewTextToQt(std::string previewText)
+void QOhosInputContext::sendInsertedPreviewTextToQt(std::string previewText, int start, int end)
 {
     auto query = tryQueryFocusObjectInputMethod(Qt::ImEnabled);
     if (query.isNull())
@@ -613,6 +614,14 @@ void QOhosInputContext::sendInsertedPreviewTextToQt(std::string previewText)
     if (!query->value(Qt::ImEnabled).toBool()) {
         qOhosPrintfDebug("%s: focus object is not able to handle InputMethod", Q_FUNC_INFO);
         return;
+    }
+
+    m_previewReplaceRange = {};
+    const auto cursor = tryQueryCursorPosition();
+    if (cursor && !(start < 0 && end < 0)) {
+        const int from = qMin(start, end);
+        const int to = qMax(start, end);
+        m_previewReplaceRange = { from - *cursor, to - from };
     }
 
     const QString previewString = QString::fromStdString(previewText);

@@ -12,14 +12,24 @@
 #include <QApplication>
 #include <QPushButton>
 #include <QDialogButtonBox>
+#include <QtWidgets/private/qdialog_p.h>
+
 #include <QSignalSpy>
 
 #include <qpa/qplatformtheme.h>
 #include <private/qguiapplication_p.h>
 
+using namespace Qt::StringLiterals;
+
 class tst_QMessageBox : public QObject
 {
     Q_OBJECT
+
+    using StaticFunc = QMessageBox::StandardButton (*)(QWidget *,
+                                                       const QString &,
+                                                       const QString&,
+                                                       QMessageBox::StandardButtons,
+                                                       QMessageBox::StandardButton);
 
 private slots:
     void initTestCase_data();
@@ -31,7 +41,9 @@ private slots:
     void escapeButton();
     void clickedButton();
     void button();
+    void statics_data();
     void statics();
+    void about_data();
     void about();
     void detailsText();
     void detailsButtonText();
@@ -44,6 +56,7 @@ private slots:
     void shortcut();
 #endif
 
+    void staticSourceCompat_data();
     void staticSourceCompat();
     void instanceSourceCompat();
 
@@ -88,7 +101,7 @@ protected:
 class ExecCloseHelper : public QObject
 {
 public:
-    enum { CloseWindow = -1 };
+    enum { CloseWindow = -1, DeleteParent = -2 };
 
     explicit ExecCloseHelper(QObject *parent = nullptr)
         : QObject(parent), m_key(0), m_timerId(0), m_testCandidate(nullptr) { }
@@ -137,6 +150,8 @@ void ExecCloseHelper::timerEvent(QTimerEvent *te)
     if (shouldHelp) {
         if (m_key == CloseWindow) {
             m_testCandidate->close();
+        } else if (m_key == DeleteParent) {
+            m_testCandidate->parent()->deleteLater();
         } else {
             QKeyEvent *ke = new QKeyEvent(QEvent::KeyPress, m_key, Qt::NoModifier);
             QCoreApplication::postEvent(m_testCandidate, ke);
@@ -391,42 +406,47 @@ void tst_QMessageBox::clickedButton()
     }
 }
 
+void tst_QMessageBox::statics_data()
+{
+    QTest::addColumn<StaticFunc>("func");
+
+#define ROW(x) QTest::addRow("%s", #x) << StaticFunc(&QMessageBox:: x)
+    ROW(information);
+    ROW(critical);
+    ROW(question);
+    ROW(warning);
+#undef ROW
+}
+
 void tst_QMessageBox::statics()
 {
-    QMessageBox::StandardButton (*statics[4])(QWidget *, const QString &,
-         const QString&, QMessageBox::StandardButtons buttons,
-         QMessageBox::StandardButton);
-
-    statics[0] = QMessageBox::information;
-    statics[1] = QMessageBox::critical;
-    statics[2] = QMessageBox::question;
-    statics[3] = QMessageBox::warning;
+    QFETCH(const StaticFunc, func);
 
     ExecCloseHelper closeHelper;
-    for (int i = 0; i < 4; i++) {
+    {
         closeHelper.start(Qt::Key_Escape);
-        QMessageBox::StandardButton sb = (*statics[i])(nullptr, "caption",
+        QMessageBox::StandardButton sb = func(nullptr, "caption",
             "text", QMessageBox::Yes | QMessageBox::No | QMessageBox::Help | QMessageBox::Cancel,
            QMessageBox::NoButton);
         QCOMPARE(sb, QMessageBox::Cancel);
         QVERIFY(closeHelper.done());
 
         closeHelper.start(ExecCloseHelper::CloseWindow);
-        sb = (*statics[i])(nullptr, "caption",
+        sb = func(nullptr, "caption",
            "text", QMessageBox::Yes | QMessageBox::No | QMessageBox::Help | QMessageBox::Cancel,
            QMessageBox::NoButton);
         QCOMPARE(sb, QMessageBox::Cancel);
         QVERIFY(closeHelper.done());
 
         closeHelper.start(Qt::Key_Enter);
-        sb = (*statics[i])(nullptr, "caption",
+        sb = func(nullptr, "caption",
            "text", QMessageBox::Yes | QMessageBox::No | QMessageBox::Help,
            QMessageBox::Yes);
         QCOMPARE(sb, QMessageBox::Yes);
         QVERIFY(closeHelper.done());
 
         closeHelper.start(Qt::Key_Enter);
-        sb = (*statics[i])(nullptr, "caption",
+        sb = func(nullptr, "caption",
            "text", QMessageBox::Yes | QMessageBox::No | QMessageBox::Help,
             QMessageBox::No);
         QCOMPARE(sb, QMessageBox::No);
@@ -448,11 +468,50 @@ void tst_QMessageBox::shortcut()
 }
 #endif
 
+enum class About { App, Qt };
+
+void tst_QMessageBox::about_data()
+{
+    QTest::addColumn<About>("what");
+    QTest::addColumn<int>("keyToSend");
+    QTest::addColumn<bool>("withParent");
+
+    constexpr auto row = [](const char *name, int keyToSend, bool withParent) {
+        for (About what : {About::App, About::Qt}) {
+            QTest::addRow("about%s-parent%s-%s",
+                          what == About::Qt ? "Qt" : "",
+                          withParent ? "ed" : "less",
+                          name)
+                << what << keyToSend << withParent;
+        }
+    };
+#define ROW(x) row(#x, x, true); row(#x, x, false);
+    ROW(Qt::Key_Escape);
+    ROW(Qt::Key_Enter);
+    ROW(ExecCloseHelper::CloseWindow);
+#undef ROW
+    row("ExecCloseHelper::DeleteParent", ExecCloseHelper::DeleteParent, true); // needs a parent
+}
+
 void tst_QMessageBox::about()
 {
+    QFETCH(const About, what);
+    QFETCH(const int, keyToSend);
+    QFETCH(const bool, withParent);
+
     ExecCloseHelper closeHelper;
-    closeHelper.start(Qt::Key_Escape);
-    QMessageBox::about(nullptr, "Caption", "This is an auto test");
+
+    QAutoPointer parent(withParent ? new QDialog : nullptr);
+
+    closeHelper.start(keyToSend);
+    switch (what) {
+    case About::App:
+        QMessageBox::about(parent.get(), u"Caption"_s, u"This is an auto test"_s);
+        break;
+    case About::Qt:
+        QMessageBox::aboutQt(parent.get(), u"Caption"_s);
+        break;
+    }
     // On Mac, about and aboutQt are not modal, so we need to
     // explicitly run the event loop
 #ifdef Q_OS_MACOS
@@ -460,20 +519,20 @@ void tst_QMessageBox::about()
 #else
     QVERIFY(closeHelper.done());
 #endif
+}
 
-    const int keyToSend = Qt::Key_Enter;
+void tst_QMessageBox::staticSourceCompat_data()
+{
+    QTest::addColumn<bool>("withParent");
 
-    closeHelper.start(keyToSend);
-    QMessageBox::aboutQt(nullptr, "Caption");
-#ifdef Q_OS_MACOS
-    QTRY_VERIFY(closeHelper.done());
-#else
-    QVERIFY(closeHelper.done());
-#endif
+    QTest::addRow("with parent") << true;
+    QTest::addRow("without parent") << false;
 }
 
 void tst_QMessageBox::staticSourceCompat()
 {
+    QFETCH(const bool, withParent);
+
     int ret;
 
     // source compat tests for < 4.2
@@ -485,39 +544,98 @@ QT_WARNING_DISABLE_DEPRECATED
     if (!QTest::qCompare(pressed, expected, #real, #exp, __FILE__, __LINE__)) \
         return; } while (false)
 
+    QAutoPointer<QDialog> parent;
+    auto maybeParent = [&] {
+        if (withParent && !parent)
+            parent = QAutoPointer(new QDialog);
+        return parent.get();
+    };
+
     ExecCloseHelper closeHelper;
+
+    constexpr int escapeLike[] = {
+        Qt::Key_Escape,
+        ExecCloseHelper::CloseWindow,
+    };
+
     closeHelper.start(Qt::Key_Enter);
-    ret = QMessageBox::information(nullptr, "title", "text", QMessageBox::Yes, QMessageBox::No);
+    ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes, QMessageBox::No);
     COMPARE(ret, QMessageBox::No);
     QVERIFY(closeHelper.done());
 
+    for (int keyToSend : escapeLike) {
+        closeHelper.start(keyToSend);
+        ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes, QMessageBox::No);
+        COMPARE(ret, QMessageBox::No);
+        QVERIFY(closeHelper.done());
+    }
+
     closeHelper.start(Qt::Key_Enter);
-    ret = QMessageBox::information(nullptr, "title", "text", QMessageBox::Yes | QMessageBox::Default, QMessageBox::No);
+    ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes | QMessageBox::Default, QMessageBox::No);
     COMPARE(ret, int(QMessageBox::Yes));
     QVERIFY(closeHelper.done());
+
+    for (int keyToSend : escapeLike) {
+        closeHelper.start(keyToSend);
+        ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes | QMessageBox::Default, QMessageBox::No);
+        COMPARE(ret, int(QMessageBox::No));
+        QVERIFY(closeHelper.done());
+    }
 
 #if QT_DEPRECATED_SINCE(6, 2)
     // The overloads below are valid only before 6.2
+
     closeHelper.start(Qt::Key_Enter);
-    ret = QMessageBox::information(nullptr, "title", "text", QMessageBox::Yes, QMessageBox::No | QMessageBox::Default);
+    ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes, QMessageBox::No | QMessageBox::Default);
     COMPARE(ret, int(QMessageBox::No));
     QVERIFY(closeHelper.done());
 
+    for (int keyToSend : escapeLike) {
+        closeHelper.start(keyToSend);
+        ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes, QMessageBox::No | QMessageBox::Default);
+        COMPARE(ret, int(QMessageBox::No));
+        QVERIFY(closeHelper.done());
+    }
+
+
     closeHelper.start(Qt::Key_Enter);
-    ret = QMessageBox::information(nullptr, "title", "text", QMessageBox::Yes | QMessageBox::Default, QMessageBox::No | QMessageBox::Escape);
+    ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes | QMessageBox::Default, QMessageBox::No | QMessageBox::Escape);
     COMPARE(ret, int(QMessageBox::Yes));
     QVERIFY(closeHelper.done());
 
+    for (int keyToSend : escapeLike) {
+        closeHelper.start(keyToSend);
+        ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes | QMessageBox::Default, QMessageBox::No | QMessageBox::Escape);
+        COMPARE(ret, int(QMessageBox::No));
+        QVERIFY(closeHelper.done());
+    }
+
+
     closeHelper.start(Qt::Key_Enter);
-    ret = QMessageBox::information(nullptr, "title", "text", QMessageBox::Yes | QMessageBox::Escape, QMessageBox::No | QMessageBox::Default);
+    ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes | QMessageBox::Escape, QMessageBox::No | QMessageBox::Default);
     COMPARE(ret, int(QMessageBox::No));
     QVERIFY(closeHelper.done());
 
+    for (int keyToSend : escapeLike) {
+        closeHelper.start(keyToSend);
+        ret = QMessageBox::information(maybeParent(), "title", "text", QMessageBox::Yes | QMessageBox::Escape, QMessageBox::No | QMessageBox::Default);
+        COMPARE(ret, int(QMessageBox::Yes));
+        QVERIFY(closeHelper.done());
+    }
+
+
     // the button text versions
     closeHelper.start(Qt::Key_Enter);
-    ret = QMessageBox::information(nullptr, "title", "text", "Yes", "No", QString(), 1);
-    COMPARE(ret, 1);
+    ret = QMessageBox::information(maybeParent(), "title", "text", "Yes", "No", QString(), 1);
+    QCOMPARE(ret, 1);
     QVERIFY(closeHelper.done());
+
+    for (int keyToSend : escapeLike) {
+        closeHelper.start(keyToSend);
+        ret = QMessageBox::information(maybeParent(), "title", "text", "Yes", "No", QString(), 0, 1);
+        QCOMPARE(ret, 1);
+        QVERIFY(closeHelper.done());
+    }
 #endif // QT_DEPRECATED_SINCE(6, 2)
 #undef COMPARE
 QT_WARNING_POP

@@ -3,8 +3,7 @@
 
 #include "qohoswantinfo_p.h"
 
-#include <QtHarmonyExtras/private/qohosenums_p.h>
-#include <QtHarmonyExtras/private/qohosjsenv_p.h>
+#include <QtHarmonyExtras/private/qohosharmonyextrasenums_p.h>
 
 #include <QtCore/qbytearray.h>
 #include <QtCore/qjsonobject.h>
@@ -14,6 +13,7 @@
 #include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qnapi_p.h>
 #include <QtCore/private/qohoscommon_p.h>
+#include <QtCore/private/qohosjsonconversions_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 
 #include <cstddef>
@@ -92,7 +92,7 @@ std::optional<detail::SharedRecord> tryConvertNapiObjectToSharedRecord(QNapi::Ob
     auto tryGetOptionalJsonObjectProp = [](const QNapi::Object &object, const std::string &propName) -> std::optional<QJsonObject> {
         auto optProp = getOptionalProperty<QNapi::Object>(object, propName);
         return optProp.has_value()
-            ? std::make_optional(QOhosJsEnv::fromNapiValue<QJsonObject>(optProp.value()))
+            ? std::make_optional(QtOhos::mapNapiObjectToJsonObject(optProp.value()))
             : std::nullopt;
     };
 
@@ -134,9 +134,9 @@ std::optional<detail::SharedRecord> tryConvertNapiObjectToSharedRecord(QNapi::Ob
 }
 
 std::optional<detail::WantInfoPriv::LaunchReason> tryMapOhosLaunchReasonToWantInfoEnum(
-    QtOhos::enums::ohos::app::ability::AbilityConstant::LaunchReason ohosLaunchReason)
+    QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant::LaunchReason ohosLaunchReason)
 {
-    using OhosLaunchReason = QtOhos::enums::ohos::app::ability::AbilityConstant::LaunchReason;
+    using OhosLaunchReason = QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant::LaunchReason;
     using WantInfoPriv = detail::WantInfoPriv;
 
     switch (ohosLaunchReason) {
@@ -164,7 +164,7 @@ detail::WantInfoPriv::LaunchReason mapJsLaunchReasonToWantInfoEnumWithFallback(
     QOhosJsState &jsState, QNapi::Number jsLaunchReason)
 {
     auto optLaunchReasonJsEnum =
-        jsState.tryMapOhosEnumFromJs<QtOhos::enums::ohos::app::ability::AbilityConstant::LaunchReason>(jsLaunchReason);
+        jsState.tryMapOhosEnumFromJs<QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant::LaunchReason>(jsLaunchReason);
     auto optLaunchReason =
         optLaunchReasonJsEnum.has_value()
             ? tryMapOhosLaunchReasonToWantInfoEnum(optLaunchReasonJsEnum.value())
@@ -204,7 +204,7 @@ WantInfoImpl::WantInfoImpl(QNapi::Object want, LaunchReason launchReason)
                 JsScopeData {
                     .want = QNapi::Reference<>::makePersistentFrom(want),
                 })))
-    , m_jsonObject(QOhosJsEnv::fromNapiValue<QJsonObject>(want))
+    , m_jsonObject(QtOhos::mapNapiObjectToJsonObject(want))
     , m_launchReason(launchReason)
 {
 }
@@ -320,20 +320,27 @@ void addNewWantConsumer(
 {
     auto contextRef = QtOhos::makeQThreadSafeRef(context);
     auto sharedWantConsumer = QtOhos::moveToSharedPtr(std::move(wantConsumer));
-    QOhosJsThreadGateway::runAndWait(
+    auto consumerHandle = QOhosJsThreadGateway::eval(
         [&](QOhosJsState &jsState) {
-            jsState.addNewWantConsumer(
-                [contextRef, sharedWantConsumer](QOhosJsState &jsState, QNapi::Object napiWant, QNapi::Object launchParam) {
-                    auto launchReason = mapJsLaunchReasonToWantInfoEnumWithFallback(
-                        jsState, launchParam.get<QNapi::Number>("launchReason"));
-                    auto wantInfo = QSharedPointer<WantInfoImpl>::create(napiWant, launchReason);
-                    contextRef.visitInQtThreadIfAlive(
-                        [sharedWantConsumer, wantInfo](auto &) {
-                            (*sharedWantConsumer)(wantInfo);
-                        });
-                });
+            return QtOhos::makeProxyWithJsThreadDeleter(
+                jsState.registerNewWantConsumer(
+                    [contextRef, sharedWantConsumer](QOhosJsState &jsState, QNapi::Object, QNapi::Object napiWant, QNapi::Object launchParam) {
+                        auto launchReason = mapJsLaunchReasonToWantInfoEnumWithFallback(
+                            jsState, launchParam.get<QNapi::Number>("launchReason"));
+                        auto wantInfo = QSharedPointer<WantInfoImpl>::create(napiWant, launchReason);
+                        contextRef.visitInQtThreadIfAlive(
+                            [sharedWantConsumer, wantInfo](auto &) {
+                                (*sharedWantConsumer)(wantInfo);
+                            });
+                    }));
         },
         Q_FUNC_INFO);
+
+    QObject::connect(
+        context, &QObject::destroyed,
+        [consumerHandle = std::move(consumerHandle)]() mutable {
+            consumerHandle.reset();
+        });
 }
 
 }

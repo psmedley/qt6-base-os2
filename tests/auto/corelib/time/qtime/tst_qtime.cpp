@@ -31,6 +31,8 @@ private Q_SLOTS:
     void addSecs_data();
     void addSecs();
     void orderingCompiles();
+    void extractOutOfRange_data();
+    void extractOutOfRange();
     void operator_eq_eq_data();
     void operator_eq_eq();
     void ordering_data();
@@ -327,6 +329,42 @@ void tst_QTime::orderingCompiles()
     QTestPrivate::testAllComparisonOperatorsCompile<QTime>();
 }
 
+void tst_QTime::extractOutOfRange_data()
+{
+    QTest::addColumn<quint32>("msecs");
+    QTest::addColumn<bool>("valid");
+
+    constexpr quint32 msecsPerDay = 24 * 60 * 60 * 1000;
+    QTest::newRow("midnight") << quint32(0) << true;
+    QTest::newRow("last-ms-of-day") << quint32(msecsPerDay - 1) << true;
+    QTest::newRow("past-end-of-day") << quint32(msecsPerDay + 1) << false;
+    QTest::newRow("int-max") << quint32(std::numeric_limits<int>::max()) << false;
+    QTest::newRow("negative-one") << quint32(-1) << false;
+    QTest::newRow("negative-two") << quint32(-2) << false;
+}
+
+void tst_QTime::extractOutOfRange()
+{
+    QFETCH(const quint32, msecs);
+    QFETCH(const bool, valid);
+
+    QByteArray byteArray;
+    QDataStream dataStream(&byteArray, QIODevice::ReadWrite);
+    dataStream << msecs;
+    dataStream.device()->reset();
+
+    QTime deserialised;
+    dataStream >> deserialised;
+    QCOMPARE(dataStream.status(), QDataStream::Ok);
+    QCOMPARE(deserialised.isValid(), valid);
+    if (valid) {
+        QCOMPARE(deserialised.msecsSinceStartOfDay(), int(msecs));
+    } else {
+        QVERIFY(deserialised.isNull());
+        QCOMPARE(deserialised.msecsSinceStartOfDay(), 0);
+    }
+}
+
 void tst_QTime::operator_eq_eq_data()
 {
     QTest::addColumn<QTime>("t1");
@@ -422,6 +460,13 @@ void tst_QTime::fromStringFormat_data()
         << u"23:59:59.999"_s << u"hh:mm:ss.z"_s << QTime(23, 59, 59, 999);
     QTest::newRow("ms-0pad") // QTBUG-147354
         << u"090924.000"_s << u"hhmmss.z"_s << QTime(9, 9, 24, 0);
+    // Empty format is matched by empty string, simply regurgitating defaults:
+    QTest::newRow("empty-matches-empty")
+        << u""_s << u""_s << QTime(0, 0);
+    // Unmatched quote is invalid format so nothing matches it:
+    QTest::newRow("lone-quote") << u"10'33"_s << u"h'm"_s << QTime();
+    QTest::newRow("empty-lone-quote") // Regression test against invalid format "matching" empty:
+        << u""_s << u"HH 'zzz.ss mm"_s << QTime();
 
     // Test unicode handling.
     QTest::newRow("emoji in format string 1")

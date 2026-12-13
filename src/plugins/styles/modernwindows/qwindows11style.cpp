@@ -207,34 +207,6 @@ static constexpr QColor shellCaptionCloseTextFillColorPrimary(0xFF,0xFF,0xFF,0xF
 static constexpr QColor shellCaptionCloseFillColorSecondary(0xC4,0x2B,0x1C,0xE6);
 static constexpr QColor shellCaptionCloseTextFillColorSecondary(0xFF,0xFF,0xFF,0xB3);
 
-
-#if QT_CONFIG(toolbutton)
-static void drawArrow(const QStyle *style, const QStyleOptionToolButton *toolbutton,
-                      const QRect &rect, QPainter *painter, const QWidget *widget = nullptr)
-{
-    QStyle::PrimitiveElement pe;
-    switch (toolbutton->arrowType) {
-    case Qt::LeftArrow:
-        pe = QStyle::PE_IndicatorArrowLeft;
-        break;
-    case Qt::RightArrow:
-        pe = QStyle::PE_IndicatorArrowRight;
-        break;
-    case Qt::UpArrow:
-        pe = QStyle::PE_IndicatorArrowUp;
-        break;
-    case Qt::DownArrow:
-        pe = QStyle::PE_IndicatorArrowDown;
-        break;
-    default:
-        return;
-    }
-    QStyleOption arrowOpt = *toolbutton;
-    arrowOpt.rect = rect;
-    style->drawPrimitive(pe, &arrowOpt, painter, widget);
-}
-#endif // QT_CONFIG(toolbutton)
-
 static qreal radioButtonInnerRadius(QStyle::State state)
 {
     qreal radius = 7.0;
@@ -433,40 +405,35 @@ void QWindows11Style::drawComplexControl(ComplexControl control, const QStyleOpt
 #if QT_CONFIG(spinbox)
     case CC_SpinBox:
         if (const QStyleOptionSpinBox *sb = qstyleoption_cast<const QStyleOptionSpinBox *>(option)) {
-            QCachedPainter cp(painter, QLatin1StringView("win11_spinbox") % HexString<uint8_t>(colorSchemeIndex),
-                              sb, sb->rect.size());
-            if (cp.needsPainting()) {
-                const auto frameRect = QRectF(option->rect).marginsRemoved(QMarginsF(1.5, 1.5, 1.5, 1.5));
-                drawRoundedRect(cp.painter(), frameRect, Qt::NoPen, inputFillBrush(option, widget));
+            const auto frameRect = QRectF(option->rect).marginsRemoved(QMarginsF(1.5, 1.5, 1.5, 1.5));
+            drawRoundedRect(painter, frameRect, Qt::NoPen, inputFillBrush(option, widget));
 
-                if (sb->frame && (sub & SC_SpinBoxFrame))
-                    drawLineEditFrame(cp.painter(), frameRect, option);
+            if (sb->frame && (sub & SC_SpinBoxFrame))
+                drawLineEditFrame(painter, frameRect, option);
 
-                const auto drawUpDown = [&](QStyle::SubControl sc,
-                                            QAbstractSpinBox::StepEnabledFlag flag) {
-                    const bool isEnabled =
-                            state.testFlag(QStyle::State_Enabled) && sb->stepEnabled.testFlag(flag);
-                    const bool isUp = sc == SC_SpinBoxUp;
-                    const QRect rect = proxy()->subControlRect(CC_SpinBox, option, sc, widget);
-                    if (isEnabled && sb->activeSubControls & sc)
-                        drawRoundedRect(cp.painter(), rect.adjusted(1, 1, -1, -2), Qt::NoPen,
-                                        winUI3Color(subtleHighlightColor));
-
-                    cp->setFont(d->assetFont);
-                    cp->setPen(sb->palette.color(isEnabled ? QPalette::Active : QPalette::Disabled,
-                                                 QPalette::ButtonText));
-                    cp->setBrush(Qt::NoBrush);
-                    cp->drawText(rect, Qt::AlignCenter, fluentIcon(isUp ? Icon::ChevronUp : Icon::ChevronDown));
-                };
-                if (sub & SC_SpinBoxUp)
-                    drawUpDown(SC_SpinBoxUp, QAbstractSpinBox::StepUpEnabled);
-                if (sub & SC_SpinBoxDown)
-                    drawUpDown(SC_SpinBoxDown, QAbstractSpinBox::StepDownEnabled);
-                if (state & State_KeyboardFocusChange && state & State_HasFocus) {
-                    QStyleOptionFocusRect fropt;
-                    fropt.QStyleOption::operator=(*option);
-                    proxy()->drawPrimitive(PE_FrameFocusRect, &fropt, cp.painter(), widget);
-                }
+            const auto drawUpDown = [&](QStyle::SubControl sc,
+                                        QAbstractSpinBox::StepEnabledFlag flag) {
+                const bool isEnabled =
+                        state.testFlag(QStyle::State_Enabled) && sb->stepEnabled.testFlag(flag);
+                const bool isUp = sc == SC_SpinBoxUp;
+                const QRect rect = proxy()->subControlRect(CC_SpinBox, option, sc, widget);
+                if (isEnabled && sb->activeSubControls & sc)
+                    drawRoundedRect(painter, rect.adjusted(1, 1, -1, -2), Qt::NoPen,
+                                    winUI3Color(subtleHighlightColor));
+                painter->setFont(d->assetFont);
+                painter->setPen(sb->palette.color(isEnabled ? QPalette::Active : QPalette::Disabled,
+                                                  QPalette::ButtonText));
+                painter->setBrush(Qt::NoBrush);
+                painter->drawText(rect, Qt::AlignCenter, fluentIcon(isUp ? Icon::ChevronUp : Icon::ChevronDown));
+            };
+            if (sub & SC_SpinBoxUp)
+                drawUpDown(SC_SpinBoxUp, QAbstractSpinBox::StepUpEnabled);
+            if (sub & SC_SpinBoxDown)
+                drawUpDown(SC_SpinBoxDown, QAbstractSpinBox::StepDownEnabled);
+            if (state & State_KeyboardFocusChange && state & State_HasFocus) {
+                QStyleOptionFocusRect fropt;
+                fropt.QStyleOption::operator=(*option);
+                proxy()->drawPrimitive(PE_FrameFocusRect, &fropt, painter, widget);
             }
         }
         break;
@@ -833,9 +800,9 @@ void QWindows11Style::drawComplexControl(ComplexControl control, const QStyleOpt
                 tool.state = mflags;
                 prx->drawPrimitive(PE_PanelButtonTool, &tool, painter, widget);
 
-                const int fontSize = painter->font().pointSize();
+                const auto fontSize = QFontInfo(painter->font()).pointSizeF();
                 QFont f(d->assetFont);
-                f.setPointSize(qRound(fontSize * 0.9f)); // a little bit smaller
+                f.setPointSizeF(fontSize * 0.9f); // a little bit smaller
                 painter->setFont(f);
                 painter->setPen(controlTextColor(option));
                 const QRect textRect(menuareaRect.topLeft(), menuareaRect.size() - QSize(fw, 0));
@@ -910,34 +877,14 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
         const QRect &r = option->rect;
         if (r.width() <= 1 || r.height() <= 1)
             break;
-        Icon ico = Icon::Help;
-        switch (element) {
-        case PE_IndicatorArrowUp:
-            ico = Icon::ChevronUpMed;
-            break;
-        case PE_IndicatorArrowDown:
-            ico = Icon::ChevronDownMed;
-            break;
-        case PE_IndicatorArrowLeft:
-            ico = Icon::ChevronLeftMed;
-            break;
-        case PE_IndicatorArrowRight:
-            ico = Icon::ChevronRightMed;
-            break;
-        default:
-            break;
-        }
-        QPainterStateGuard psg(painter);
         if (option->state.testFlag(State_Sunken)) {
             const auto bsx = proxy()->pixelMetric(PM_ButtonShiftHorizontal, option, widget);
             const auto bsy = proxy()->pixelMetric(PM_ButtonShiftVertical, option, widget);
             if (bsx != 0 || bsy != 0)
                 painter->translate(bsx, bsy);
         }
-        painter->setFont(d->assetFont);
-        painter->setPen(option->palette.buttonText().color());
-        painter->setBrush(option->palette.buttonText());
-        painter->drawText(option->rect, Qt::AlignCenter, fluentIcon(ico));
+        drawIndicatorArrow(painter, option->rect, element,
+                           option->palette.color(QPalette::ButtonText));
         break;
     }
     case PE_FrameFocusRect: {
@@ -965,7 +912,6 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
     case PE_FrameTabWidget:
 #if QT_CONFIG(tabwidget)
         if (const QStyleOptionTabWidgetFrame *frame = qstyleoption_cast<const QStyleOptionTabWidgetFrame *>(option)) {
-            QPainterStateGuard psg(painter);
             const auto clipRegion = painter->clipRegion();
 
             painter->setPen(highContrastTheme ? frame->palette.buttonText().color()
@@ -1006,7 +952,6 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
         if (const QStyleOptionHeader *header = qstyleoption_cast<const QStyleOptionHeader *>(option)) {
             const auto indicator = header->sortIndicator;
             if (indicator != QStyleOptionHeader::None) {
-                QPainterStateGuard psg(painter);
                 QFont f(d->assetFont);
                 f.setPointSize(option->rect.height());
                 painter->setFont(f);
@@ -1192,7 +1137,6 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
     case PE_PanelItemViewItem:
         if (const QStyleOptionViewItem *vopt = qstyleoption_cast<const QStyleOptionViewItem *>(option)) {
             if (vopt->backgroundBrush.style() != Qt::NoBrush) {
-                QPainterStateGuard psg(painter);
                 painter->setBrushOrigin(vopt->rect.topLeft());
                 painter->fillRect(vopt->rect, vopt->backgroundBrush);
             }
@@ -1200,9 +1144,6 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
         break;
     case PE_PanelItemViewRow:
         if (const QStyleOptionViewItem *vopt = qstyleoption_cast<const QStyleOptionViewItem *>(option)) {
-            // this is only called from a QTreeView to paint
-            //  - the tree branch decoration (incl. selected/hovered or not)
-            //  - the (alternate) background of the item in always unselected state
             const QRect &rect = vopt->rect;
             const bool isRtl = option->direction == Qt::RightToLeft;
             if (rect.width() <= 0)
@@ -1220,16 +1161,14 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
 
             if (option->state & State_Selected && !highContrastTheme) {
                 // keep in sync with CE_ItemViewItem QListView indicator painting
-                if (!qobject_cast<const QTableView *>(widget)) {
-                    const auto col = option->palette.accent().color();
-                    painter->setBrush(col);
-                    painter->setPen(col);
-                    const auto xPos = isRtl ? rect.right() - 4.5f : rect.left() + 3.5f;
-                    const auto yOfs = rect.height() / 4.;
-                    QRectF r(QPointF(xPos, rect.y() + yOfs),
-                             QPointF(xPos + 1, rect.y() + rect.height() - yOfs));
-                    painter->drawRoundedRect(r, 1, 1);
-                }
+                const auto col = option->palette.accent().color();
+                painter->setBrush(col);
+                painter->setPen(col);
+                const auto xPos = isRtl ? rect.right() - 4.5f : rect.left() + 3.5f;
+                const auto yOfs = rect.height() / 4.;
+                QRectF r(QPointF(xPos, rect.y() + yOfs),
+                            QPointF(xPos + 1, rect.y() + rect.height() - yOfs));
+                painter->drawRoundedRect(r, 1, 1);
             }
 
             const bool isTreeDecoration = vopt->features.testFlag(
@@ -1253,12 +1192,10 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
                 painter->setBrush(view->alternatingRowColors() && state & State_Selected ? calculateAccentColor(option) : WINUI3Colors[colorSchemeIndex][subtleHighlightColor]);
                 painter->setPen(Qt::NoPen);
                 if (isFirst) {
-                    QPainterStateGuard psg(painter);
                     painter->setClipRect(rect);
                     painter->drawRoundedRect(rect.marginsRemoved(QMargins(2, 2, -secondLevelRoundingRadius, 2)),
                                              secondLevelRoundingRadius, secondLevelRoundingRadius);
                 } else if (isLast) {
-                    QPainterStateGuard psg(painter);
                     painter->setClipRect(rect);
                     painter->drawRoundedRect(rect.marginsRemoved(QMargins(-secondLevelRoundingRadius, 2, 2, 2)),
                                              secondLevelRoundingRadius, secondLevelRoundingRadius);
@@ -1333,7 +1270,6 @@ void QWindows11Style::drawPrimitive(PrimitiveElement element, const QStyleOption
 #if QT_CONFIG(tabbar)
     case PE_FrameTabBarBase:
         if (const auto *tab = qstyleoption_cast<const QStyleOptionTabBarBase *>(option)) {
-            QPainterStateGuard psg(painter, QPainterStateGuard::InitialState::NoSave);
             const auto clipRegion = painter->clipRegion();
 
             painter->setPen(highContrastTheme ? tab->palette.buttonText().color()
@@ -1383,7 +1319,6 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
 #if QT_CONFIG(tabbar)
     case CE_TabBarTabShape:
         if (const QStyleOptionTab *tab = qstyleoption_cast<const QStyleOptionTab *>(option)) {
-            QPainterStateGuard psg(painter, QPainterStateGuard::InitialState::NoSave);
             const bool isSelected = tab->state.testFlag(State_Selected);
             const auto clipRegion = painter->clipRegion();
             const bool onlyOne = tab->position == QStyleOptionTab::OnlyOneTab
@@ -1430,9 +1365,7 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
             if (!proxy()->styleHint(SH_UnderlineShortcut, option, widget))
                 alignment |= Qt::TextHideMnemonic;
 
-            QPainterStateGuard psg(painter, QPainterStateGuard::InitialState::NoSave);
             if (verticalTabs) {
-                psg.save();
                 int newX, newY, newRot;
                 if (tab->shape == QTabBar::RoundedEast || tab->shape == QTabBar::TriangularEast) {
                     newX = tr.width() + tr.x();
@@ -1527,7 +1460,7 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
                     }
                     pr.translate(shiftX, shiftY);
                     if (hasArrow) {
-                        drawArrow(proxy(), toolbutton, pr, painter, widget);
+                        drawIndicatorArrow(painter, pr, toolbutton, widget);
                     } else {
                         const auto vr = QStyle::visualRect(toolbutton->direction, rect, pr);
                         proxy()->drawItemPixmap(painter, vr, Qt::AlignCenter, pm);
@@ -1540,11 +1473,10 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
                                           toolbutton->state & State_Enabled, text);
                 } else {
                     rect.translate(shiftX, shiftY);
-                    if (hasArrow) {
-                        drawArrow(proxy(), toolbutton, rect, painter, widget);
-                    } else {
+                    if (hasArrow)
+                        drawIndicatorArrow(painter, rect, toolbutton, widget);
+                    else
                         proxy()->drawItemPixmap(painter, rect, Qt::AlignCenter, pm);
-                    }
                 }
             }
         }
@@ -1599,7 +1531,6 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
         break;
     case CE_ProgressBarContents:
         if (const auto baropt = qstyleoption_cast<const QStyleOptionProgressBar *>(option)) {
-            QPainterStateGuard psg(painter);
             QRectF rect = option->rect;
             painter->translate(rect.topLeft());
             rect.translate(-rect.topLeft());
@@ -1695,7 +1626,6 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
     case CE_PushButtonBevel:
         if (const QStyleOptionButton *btn = qstyleoption_cast<const QStyleOptionButton *>(option))  {
             using namespace StyleOptionHelper;
-            QPainterStateGuard psg(painter);
 
             const auto rect = QRectF(btn->rect).marginsRemoved(QMarginsF(1.5, 1.5, 1.5, 1.5));
             if (btn->features.testFlag(QStyleOptionButton::Flat)) {
@@ -1718,9 +1648,9 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
                 const auto vindRect = visualRect(btn->direction, btn->rect, indRect);
                 textRect.setWidth(textRect.width() - indSize);
 
-                int fontSize = painter->font().pointSize();
+                const auto fontSize = QFontInfo(painter->font()).pointSizeF();
                 QFont f(d->assetFont);
-                f.setPointSize(qRound(fontSize * 0.9f)); // a little bit smaller
+                f.setPointSizeF(fontSize * 0.9f); // a little bit smaller
                 painter->setFont(f);
                 painter->setPen(controlTextColor(option));
                 painter->drawText(vindRect, Qt::AlignCenter, fluentIcon(Icon::ChevronDownMed));
@@ -1873,9 +1803,9 @@ void QWindows11Style::drawControl(ControlElement element, const QStyleOption *op
                 painter->drawText(vRect, text_flags, textToDraw);
             }
             if (menuitem->menuItemType == QStyleOptionMenuItem::SubMenu) {// draw sub menu arrow
-                int fontSize = menuitem->font.pointSize();
+                const auto fontSize = QFontInfo(painter->font()).pointSizeF();
                 QFont f(d->assetFont);
-                f.setPointSize(qRound(fontSize * 0.9f)); // a little bit smaller
+                f.setPointSizeF(fontSize * 0.9f); // a little bit smaller
                 painter->setFont(f);
                 int yOfs = qRound(fontSize / 3.0f); // an offset to align the '>' with the baseline of the text
                 QPoint tl(rect.right() - 2 * QWindowsStylePrivate::windowsArrowHMargin - contentItemHMargin,
@@ -2102,8 +2032,15 @@ QRect QWindows11Style::subElementRect(QStyle::SubElement element, const QStyleOp
         if (!ret.isValid() || highContrastTheme)
             return ret;
 
-        if (const QListView *lv = qobject_cast<const QListView *>(widget);
-            lv && lv->viewMode() != QListView::IconMode) {
+        const auto needPlaceForSelectionMarker = [](const QWidget *w) {
+            if (qobject_cast<const QTableView *>(w))
+                return true;
+            if (const QListView *lv = qobject_cast<const QListView *>(w);
+                lv && lv->viewMode() != QListView::IconMode)
+                return true;
+            return false;
+        };
+        if (needPlaceForSelectionMarker(widget)) {
             const int xOfs = contentHMargin;
             const bool isRtl = option->direction == Qt::RightToLeft;
             if (isRtl) {
@@ -2233,27 +2170,33 @@ QRect QWindows11Style::subControlRect(ComplexControl control, const QStyleOption
             const int fw = spinbox->frame
                     ? proxy()->pixelMetric(PM_SpinBoxFrameWidth, spinbox, widget)
                     : 0;
-            const int buttonHeight = hasButtons
-                    ? qMin(spinbox->rect.height() - 3 * fw, spinbox->fontMetrics.height() * 5 / 4)
-                    : 0;
-            const QSize buttonSize(buttonHeight * 6 / 5, buttonHeight);
-            const int textFieldLength = spinbox->rect.width() - 2 * fw - 2 * buttonSize.width();
+            int textFieldLength = spinbox->rect.width() - 2 * fw;
+            int buttonHeight = 0;
+            int buttonWidth = 0;
+            if (hasButtons) {
+                const QWidget *w = qobject_cast<QWidget *>(spinbox->styleObject);
+                buttonWidth = w
+                        ? widthFromChar(w->font(), Icon::ChevronUp, m_fontPoint2ChevronUpWidth)
+                        : spinbox->fontMetrics.horizontalAdvance(fluentIcon(Icon::ChevronUp));
+                buttonHeight = spinbox->rect.height() - 4 * fw; // 4 * fw - some more space around the buttons
+                textFieldLength -= 2 * (buttonWidth + fw) + 2 * fw;
+            }
             const QPoint topLeft(spinbox->rect.topLeft() + QPoint(fw, fw));
             switch (subControl) {
             case SC_SpinBoxUp:
             case SC_SpinBoxDown: {
                 if (!hasButtons)
                     return QRect();
-                const int yOfs = ((spinbox->rect.height() - 2 * fw) - buttonSize.height()) / 2;
-                ret = QRect(topLeft.x() + textFieldLength, topLeft.y() + yOfs, buttonSize.width(),
-                            buttonSize.height());
+                const int yOfs = ((spinbox->rect.height() - 2 * fw) - buttonHeight) / 2;
+                ret = QRect(topLeft.x() + textFieldLength + fw, topLeft.y() + yOfs, buttonWidth,
+                            buttonHeight);
                 if (subControl == SC_SpinBoxDown)
-                    ret.moveRight(ret.right() + buttonSize.width());
+                    ret.moveRight(ret.right() + buttonWidth + fw);
                 break;
             }
             case SC_SpinBoxEditField:
                 ret = QRect(topLeft,
-                            spinbox->rect.bottomRight() - QPoint(fw + 2 * buttonSize.width(), fw));
+                            QPoint(topLeft.x() + textFieldLength, spinbox->rect.bottom() - fw));
                 break;
             case SC_SpinBoxFrame:
                 ret = spinbox->rect;
@@ -2492,16 +2435,22 @@ QSize QWindows11Style::sizeFromContents(ContentsType type, const QStyleOption *o
 #endif // QT_CONFIG(menu)
 #if QT_CONFIG(spinbox)
     case CT_SpinBox: {
-        if (const auto *spinBoxOpt = qstyleoption_cast<const QStyleOptionSpinBox *>(option)) {
+        if (const auto *spinbox = qstyleoption_cast<const QStyleOptionSpinBox *>(option)) {
             // Add button + frame widths
-            const bool hasButtons = (spinBoxOpt->buttonSymbols != QAbstractSpinBox::NoButtons);
-            const int margins = 8;
-            const int buttonWidth = hasButtons ? 16 + contentItemHMargin : 0;
-            const int frameWidth = spinBoxOpt->frame
+            const bool hasButtons = (spinbox->buttonSymbols != QAbstractSpinBox::NoButtons);
+            const int margins = 0;
+            int buttonWidth = 0;
+            if (hasButtons) {
+                buttonWidth = widget
+                        ? widthFromChar(widget->font(), Icon::ChevronUp, m_fontPoint2ChevronUpWidth)
+                        : spinbox->fontMetrics.horizontalAdvance(fluentIcon(Icon::ChevronUp));
+                buttonWidth += 3;   // margins, see subControlRect/SC_SpinBoxUp/Down
+            }
+            const int frameWidth = spinbox->frame
                     ? proxy()->pixelMetric(PM_SpinBoxFrameWidth, option, widget)
                     : 0;
-
-            contentSize += QSize(2 * buttonWidth + 2 * frameWidth + 2 * margins, 2 * frameWidth);
+            // 4 -> SE_LineEditContents removes 4px left and right
+            contentSize += QSize(2 * (buttonWidth + frameWidth + margins + 4), 2 * frameWidth);
         }
         break;
     }
@@ -2523,6 +2472,7 @@ QSize QWindows11Style::sizeFromContents(ContentsType type, const QStyleOption *o
             contentSize = QWindowsStyle::sizeFromContents(type, option, size, widget); // don't rely on QWindowsThemeData
             contentSize += QSize(0, 4); // for the lineedit frame
         }
+        contentSize += QSize(2 * 4, 0); // SE_LineEditContents removes 4px left and right
         break;
     }
     case CT_HeaderSection:
@@ -2616,7 +2566,6 @@ QSize QWindows11Style::sizeFromContents(ContentsType type, const QStyleOption *o
  */
 int QWindows11Style::pixelMetric(PixelMetric metric, const QStyleOption *option, const QWidget *widget) const
 {
-    Q_D(const QWindows11Style);
     int res = 0;
 
     switch (metric) {
@@ -2670,18 +2619,8 @@ int QWindows11Style::pixelMetric(PixelMetric metric, const QStyleOption *option,
     case PM_MenuButtonIndicator: {
         res = contentItemHMargin;
         if (widget) {
-            const int fontSize = widget->font().pointSize();
-            auto it = m_fontPoint2ChevronDownMedWidth.find(fontSize);
-            if (it == m_fontPoint2ChevronDownMedWidth.end()) {
-                QFont f(d->assetFont);
-                f.setPointSize(qRound(fontSize * 0.9f)); // a little bit smaller
-                QFontMetrics fm(f);
-                const auto width = fm.horizontalAdvance(fluentIcon(Icon::ChevronDownMed));
-                m_fontPoint2ChevronDownMedWidth.insert(fontSize, width);
-                res += width;
-            } else {
-                res += it.value();
-            }
+            res += qRound(widthFromChar(widget->font(), Icon::ChevronDownMed,
+                                        m_fontPoint2ChevronDownMedWidth) * 0.9);
         } else {
             res += 12;
         }
@@ -3200,9 +3139,71 @@ void QWindows11Style::drawLineEditFrame(QPainter *p, const QRectF &rect, const Q
     }
 }
 
+void QWindows11Style::drawIndicatorArrow(QPainter *painter, const QRect &rect,
+                                         PrimitiveElement arrowType, QPen pen) const
+{
+    Q_D(const QWindows11Style);
+
+    if (rect.width() <= 1 || rect.height() <= 1)
+        return;
+    Icon ico = Icon::Help;
+    switch (arrowType) {
+    case PE_IndicatorArrowUp:
+        ico = Icon::ChevronUpMed;
+        break;
+    case PE_IndicatorArrowDown:
+        ico = Icon::ChevronDownMed;
+        break;
+    case PE_IndicatorArrowLeft:
+        ico = Icon::ChevronLeftMed;
+        break;
+    case PE_IndicatorArrowRight:
+        ico = Icon::ChevronRightMed;
+        break;
+    default:
+        return;
+    }
+    QPainterStateGuard psg(painter);
+    painter->setFont(d->assetFont);
+    painter->setPen(pen);
+    painter->drawText(rect, Qt::AlignCenter, fluentIcon(ico));
+}
+
+#if QT_CONFIG(toolbutton)
+void QWindows11Style::drawIndicatorArrow(QPainter *painter, const QRect &rect,
+                                         const QStyleOptionToolButton *option,
+                                         const QWidget *widget) const
+{
+    const auto arrowType = QCommonStylePrivate::arrowToPrimitiveElement(option->arrowType);
+    QStyleOption arrowOpt = *option;
+    arrowOpt.rect = rect;
+    arrowOpt.palette.setColor(QPalette::ButtonText, controlTextColor(option));
+    proxy()->drawPrimitive(arrowType, &arrowOpt, painter, widget);
+}
+#endif
+
+
 QColor QWindows11Style::winUI3Color(enum WINUI3Color col) const
 {
     return WINUI3Colors[colorSchemeIndex][col];
+}
+
+template <typename C>
+int QWindows11Style::widthFromChar(const QFont &widgetFont, Icon icon, C &cacheContainer) const
+{
+    Q_D(const QWindows11Style);
+    int fontSize = QFontInfo(widgetFont).pointSize();
+    if (fontSize <= 0)
+        fontSize = widgetFont.pixelSize() * -1;
+    auto it = cacheContainer.find(fontSize);
+    if (it == cacheContainer.end()) {
+        QFont f(d->assetFont);
+        QFontMetrics fm(f.resolve(widgetFont));
+        const auto width = fm.horizontalAdvance(fluentIcon(icon));
+        cacheContainer.insert(fontSize, width);
+        return width;
+    }
+    return it.value();
 }
 
 #undef SET_IF_UNRESOLVED

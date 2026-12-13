@@ -4,20 +4,18 @@
 #ifndef QOHOSNATIVEMOUSEEVENTSHANDLER_H
 #define QOHOSNATIVEMOUSEEVENTSHANDLER_H
 
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/qglobal.h>
 #include <QtGui/qwindow.h>
 #include <qarkui/input.h>
 #include <qohosinputmethodeventhandler.h>
-#include <qohosplugincore.h>
-#include <render/qohoshovereventsgenerator.h>
 
 QT_BEGIN_NAMESPACE
 
 QOhosConsumer<QArkUi::NativeNodeMouseEvent> makeQOhosNativeMouseEventsHandler(
     QtOhos::QThreadSafeRef<QWindow> qWindowRef,
-    QtOhos::QThreadSafeRef<QOhosInputMethodEventHandler> imEventHandlerRef,
-    std::shared_ptr<QOhosHoverEventsGenerator> hoverEventsGenerator);
+    QtOhos::QThreadSafeRef<QOhosInputMethodEventHandler> imEventHandlerRef);
 
 QT_END_NAMESPACE
 

@@ -6,6 +6,7 @@
 #include <QtCore/qscopeguard.h>
 #include <cstdint>
 #include <qarkui/qxcomponentregistry.h>
+#include <qohosqabilityinstancesmanager.h>
 #include <qohosutils.h>
 #include <render/qohoswindowproxy.h>
 #include <render/qxcomponent.h>
@@ -36,6 +37,7 @@ struct SubWindowOptions
     std::string windowTitle;
     bool decorEnabled;
     bool isModal;
+    bool maximizeSupported;
     QRect windowRect;
 };
 
@@ -47,6 +49,7 @@ struct SubWindowOnAppearContext
     QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData> resultConsumer;
     std::shared_ptr<QtOhos::QAbilityPeer> qAbilityPeer;
     WindowProxyType windowProxyType;
+    bool subWindowMaximizeSupported = false;
     QtOhos::QObjectThreadSafeRef owningQWindowRef;
 };
 
@@ -57,6 +60,7 @@ struct LocalStorageForWindowCreateInfo
     QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData> resultConsumer;
     std::shared_ptr<QtOhos::QAbilityPeer> qAbilityPeer;
     WindowProxyType windowProxyType;
+    bool subWindowMaximizeSupported = false;
     QtOhos::QObjectThreadSafeRef owningQWindowRef;
 };
 
@@ -115,6 +119,8 @@ QNapi::Promise createSubWindowWithOptions(
                     "windowRect", makeRectObject(windowStageOrWindowObject.Env(), subWindowOptions.windowRect)
                 }
             });
+    if (subWindowOptions.maximizeSupported)
+        subWindowOptionsObject.set("maximizeSupported", true);
 
     return windowStageOrWindowObject.evalToPromiseOrRejectOnThrow(
         "createSubWindowWithOptions(*)",
@@ -176,6 +182,7 @@ makeSubWindowOnAppearCallbackHandler(SubWindowOnAppearContext subWindowOnAppearC
                 .qAbilityPeer = sharedContext->qAbilityPeer,
                 .jsWindow = std::move(sharedContext->windowObject),
                 .windowProxyType = sharedContext->windowProxyType,
+                .subWindowMaximizeSupported = sharedContext->subWindowMaximizeSupported,
                 .nodeXComponent = std::make_shared<QXComponentNode>(xComponent),
                 .jsKeepAliveData = QtOhos::moveToSharedPtr(std::move(sharedContext->localStorageObj)),
                 .owningQWindowRef = sharedContext->owningQWindowRef,
@@ -217,6 +224,7 @@ QNapi::Object makeLocalStorageForWindow(
                     .resultConsumer = std::move(createInfo.resultConsumer),
                     .qAbilityPeer = std::move(createInfo.qAbilityPeer),
                     .windowProxyType = createInfo.windowProxyType,
+                    .subWindowMaximizeSupported = createInfo.subWindowMaximizeSupported,
                     .owningQWindowRef = createInfo.owningQWindowRef,
                 }),
             }
@@ -237,20 +245,22 @@ QNapi::Promise onWindowCreatedLoadWindowContents(
         std::string contentPagePath;
     };
 
-    return !context.disableWindowFocusableBeforeLoadContentHack
-        ? loadWindowContents(windowObject, context.localStorage, context.contentPagePath)
-        : windowObject.evalToPromiseOrRejectOnThrow("setWindowFocusable(*)", {false})
-            .withContext(LoadWindowContentsArgs {
-                .window = Napi::Persistent(windowObject),
-                .localStorage = Napi::Persistent(context.localStorage),
-                .contentPagePath = context.contentPagePath,
-            })
-            .onThenWithContext([](LoadWindowContentsArgs &windowLocalStoragePair) {
-                return loadWindowContents(
-                    windowLocalStoragePair.window.Value(),
-                    windowLocalStoragePair.localStorage.Value(),
-                    windowLocalStoragePair.contentPagePath);
-            });
+    if (!context.disableWindowFocusableBeforeLoadContentHack)
+        return loadWindowContents(windowObject, context.localStorage, context.contentPagePath);
+
+    auto loadWindowContentsArgs = LoadWindowContentsArgs {
+        .window = Napi::Persistent(windowObject),
+        .localStorage = Napi::Persistent(context.localStorage),
+        .contentPagePath = context.contentPagePath,
+    };
+
+    return windowObject.evalToPromiseOrRejectOnThrow("setWindowFocusable(*)", {false})
+        .onThen([loadWindowContentsArgs = std::move(loadWindowContentsArgs)]() {
+            return loadWindowContents(
+                loadWindowContentsArgs.window.Value(),
+                loadWindowContentsArgs.localStorage.Value(),
+                loadWindowContentsArgs.contentPagePath);
+        });
 }
 
 }
@@ -280,7 +290,7 @@ void makeWindowProxyDataForMainWindowInJsThread(
         abilityStartupOptions.set("windowMode", fullscreenWindowMode);
     }
 
-    jsState.startNewQAbilityInstance(
+    QtOhos::QAbilityInstancesManager::instance(jsState).startNewInstance(
         optBaseQAbility.value(), createInfo.qWindowRef,
         abilityStartupOptions,
         [qWindowRef = createInfo.qWindowRef,
@@ -311,8 +321,8 @@ void makeWindowProxyDataForExistingMainWindowInJsThread(
     }
     optQUiAbilityPeer->setQWindow(jsState.env(), createInfo.qWindowRef);
 
-    auto window = optQUiAbilityPeer->windowStage().eval<QNapi::Object>("getMainWindowSync()");
-    auto nativeNodeXComponentId = QXComponentId::createForNativeNodeMainWindow(optQUiAbilityPeer->instanceId());
+    auto window = optQUiAbilityPeer->window();
+    auto nativeNodeXComponentId = QXComponentId::createForNativeNodeMainWindow(createInfo.qAbilityInstanceId);
     auto nodeXComponent = takeNodeXComponentFromRegistryOrFail(nativeNodeXComponentId);
 
     resultConsumer(
@@ -356,18 +366,30 @@ void makeWindowProxyDataForSubWindowInJsThread(
         QXComponentId xComponentId;
         std::shared_ptr<QtOhos::QAbilityPeer> qAbilityPeer;
         QtOhos::QObjectThreadSafeRef owningQWindowRef;
+        bool createdWithMaximizeSupport;
     };
 
     auto qAbilityPeer = getQAbilityPeerByInstanceIdOrFail(jsState, createInfo.qAbilityInstanceId);
 
     const auto windowName = makeOhosUniqueSystemWindowName(createInfo.windowId);
 
+    auto context = QtOhos::moveToSharedPtr(Context {
+        .disableWindowFocusableBeforeLoadContentHack = createInfo.disableWindowFocusableBeforeLoadContentHack,
+        .xComponentId = xComponentId,
+        .qAbilityPeer = qAbilityPeer,
+        .owningQWindowRef = createInfo.window,
+        .createdWithMaximizeSupport = createInfo.maximizeSupported,
+    });
+
     // Prefer createSubWindowWithOptions() when the capability is present, but fall back to the
     // @crossplatform createSubWindow() when it is absent or fails (its dropped options are
-    // applied separately after creation anyway) rather than aborting the application.
+    // applied separately after creation anyway, except maximizeSupported) rather than aborting
+    // the application.
     auto subWindowCreationPromise = [&]() -> QNapi::Promise {
-        if (!isWindowSessionManagerAvailable(jsState))
+        if (!isWindowSessionManagerAvailable(jsState)) {
+            context->createdWithMaximizeSupport = false;
             return createSubWindowViaWindowStage(qAbilityPeer, windowName);
+        }
 
         return createSubWindowWithOptions(
                    windowStageOrWindowObject,
@@ -376,42 +398,39 @@ void makeWindowProxyDataForSubWindowInJsThread(
                        .windowTitle = createInfo.windowTitle,
                        .decorEnabled = createInfo.decorEnabled,
                        .isModal = createInfo.modal,
+                       .maximizeSupported = createInfo.maximizeSupported,
                        .windowRect = createInfo.windowRect,
                    })
-            .onCatch([qAbilityPeer, windowName](const QtOhos::CallbackInfo &) -> QNapi::Promise {
+            .onCatch([context, qAbilityPeer, windowName](const QtOhos::CallbackInfo &) -> QNapi::Promise {
                 // Unsupported in some window contexts even when the capability is advertised.
                 qOhosPrintfWarning(
                     "createSubWindowWithOptions() is unavailable in this context; "
                     "falling back to createSubWindow()");
+                context->createdWithMaximizeSupport = false;
                 return createSubWindowViaWindowStage(qAbilityPeer, windowName);
             });
     }();
 
     subWindowCreationPromise
-        .withContext(Context {
-            .disableWindowFocusableBeforeLoadContentHack = createInfo.disableWindowFocusableBeforeLoadContentHack,
-            .xComponentId = xComponentId,
-            .qAbilityPeer = qAbilityPeer,
-            .owningQWindowRef = createInfo.window,
-        })
-        .onThenWithContext([resultConsumer = std::move(resultConsumer)](const QtOhos::CallbackInfo &cbInfo, Context &context) mutable {
+        .onThen([resultConsumer = std::move(resultConsumer), context](const QtOhos::CallbackInfo &cbInfo) mutable {
             auto windowObject = cbInfo.getFirstArg<QNapi::Object>(Q_FUNC_INFO);
 
             auto localStorage = makeLocalStorageForWindow(
                 cbInfo.jsState(),
                 LocalStorageForWindowCreateInfo {
-                    .xComponentId = context.xComponentId,
+                    .xComponentId = context->xComponentId,
                     .windowObject = windowObject,
                     .resultConsumer = std::move(resultConsumer),
-                    .qAbilityPeer = context.qAbilityPeer,
+                    .qAbilityPeer = context->qAbilityPeer,
                     .windowProxyType = WindowProxyType::SubWindow,
-                    .owningQWindowRef = context.owningQWindowRef,
+                    .subWindowMaximizeSupported = context->createdWithMaximizeSupport,
+                    .owningQWindowRef = context->owningQWindowRef,
                 });
 
             return onWindowCreatedLoadWindowContents(
                 cbInfo.jsState(), windowObject,
                 OnWindowCreatedLoadWindowContentsContext {
-                    .disableWindowFocusableBeforeLoadContentHack = context.disableWindowFocusableBeforeLoadContentHack,
+                    .disableWindowFocusableBeforeLoadContentHack = context->disableWindowFocusableBeforeLoadContentHack,
                     .contentPagePath = "pages/SubWindowNativeNode",
                     .localStorage = localStorage,
                 });
@@ -450,14 +469,15 @@ void makeWindowProxyDataForFloatWindowInJsThread(
         QtOhos::QObjectThreadSafeRef owningQWindowRef;
     };
 
+    auto context = Context {
+        .xComponentId = xComponentId,
+        .qAbilityPeer = qAbilityPeer,
+        .owningQWindowRef = createInfo.qWindowRef,
+    };
+
     jsState
         .evalToPromiseOrRejectOnThrow("@ohos.window.createWindow(*)", {configurationObject})
-        .withContext(Context {
-            .xComponentId = xComponentId,
-            .qAbilityPeer = qAbilityPeer,
-            .owningQWindowRef = createInfo.qWindowRef,
-        })
-        .onThenWithContext([resultConsumer = std::move(resultConsumer)](const QtOhos::CallbackInfo &cbInfo, Context &context) mutable {
+        .onThen([resultConsumer = std::move(resultConsumer), context = std::move(context)](const QtOhos::CallbackInfo &cbInfo) mutable {
             auto windowObject = cbInfo.getFirstArg<QNapi::Object>(Q_FUNC_INFO);
 
             auto localStorage = makeLocalStorageForWindow(

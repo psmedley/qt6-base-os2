@@ -62,25 +62,31 @@ void QOhosFloatingWindow::setGeometry(const QRect &rect)
         && view->viewType() == QOhosView::ViewType::MainWindow;
 
     if (geometryControlledBySystem) {
-        setWindowGeometryFromOhos(windowGeometry());
+        const auto actualGeometry = QPlatformWindow::geometry();
+        QPlatformWindow::setGeometry(rect);
+        setWindowGeometryFromOhos(actualGeometry);
         return;
     }
 
     auto *currentScreen = QOhosPlatformWindow::screen();
     QOhosPlatformWindow::setGeometry(rect);
+    const auto frameGeometry = lastRequestedWindowFrameGeometry();
 
-    auto *targetScreen = QOhosPlatformWindow::screenForGeometry(rect.marginsAdded(frameMargins()));
+    auto *targetScreen = QOhosPlatformWindow::screenForGeometry(frameGeometry);
     if (targetScreen != nullptr && targetScreen != currentScreen)
         QWindowSystemInterface::handleWindowScreenChanged(window(), targetScreen->screen());
 
     if (view != nullptr) {
-        auto frameGeometry = rect.marginsAdded(frameMargins());
         if (!qt_window_private(window())->positionAutomatic)
             view->setPosition(frameGeometry.topLeft());
         view->setSize(frameGeometry.size());
 
         if (view->viewType() == QOhosView::ViewType::EmbeddedWindow)
             setWindowGeometryFromOhos(rect);
+        else if (rect.size() != lastReportedWindowSize())
+            m_optSizeBeforeResizeRequest = lastReportedWindowSize();
+        else
+            m_optSizeBeforeResizeRequest.reset();
     }
 }
 
@@ -288,10 +294,19 @@ void QOhosFloatingWindow::handleWindowEvent(QOhosWindowProxy::WindowEvent evt)
 
     if (evt.type != QOhosWindowProxy::WindowEventType::WINDOW_SHOWN)
         m_activationEventDeferredUntilWindowUnblocked.reset();
+    if (evt.type == QOhosWindowProxy::WindowEventType::WINDOW_INACTIVE
+        || evt.type == QOhosWindowProxy::WindowEventType::WINDOW_HIDDEN) {
+        m_activationEventDeferredUntilExposed.reset();
+    }
 
     switch (evt.type) {
     case QOhosWindowProxy::WindowEventType::WINDOW_ACTIVE:
     {
+        if (m_view->viewType() != QOhosView::ViewType::EmbeddedWindow && !isExposed()) {
+            m_activationEventDeferredUntilExposed = evt;
+            return;
+        }
+
         QWindow *modalWindow = nullptr;
         if (QGuiApplicationPrivate::instance()->isWindowBlocked(qWindow, &modalWindow)
             && qWindow != modalWindow) {
@@ -322,7 +337,8 @@ void QOhosFloatingWindow::handleWindowEvent(QOhosWindowProxy::WindowEvent evt)
     case QOhosWindowProxy::WindowEventType::WINDOW_HIDDEN:
         if (!checkWindowAcceptsFocus() && QGuiApplicationPrivate::focus_window == qWindow)
             focusHijackingPopupHidden();
-        setExposedFromOhos(false);
+        updateMinimizedFromPlatformVisibility(false);
+        setShownFromOhos(false);
         break;
     case QOhosWindowProxy::WindowEventType::WINDOW_SHOWN:
         // HACK
@@ -333,13 +349,31 @@ void QOhosFloatingWindow::handleWindowEvent(QOhosWindowProxy::WindowEvent evt)
         // window state.
         if (previousWindowEventType == QOhosWindowProxy::WindowEventType::WINDOW_HIDDEN && !qWindow->isVisible())
             qWindow->setVisible(true);
-        setExposedFromOhos(true);
+        updateMinimizedFromPlatformVisibility(true);
+        setShownFromOhos(true);
         startAsyncWaitForNodeResizeIfNeeded();
         break;
     case QOhosWindowProxy::WindowEventType::WINDOW_DESTROYED:
         notifyWindowDestroyedFromOhos();
         return;
     }
+}
+
+void QOhosFloatingWindow::updateMinimizedFromPlatformVisibility(bool platformShown)
+{
+    if (m_view->viewType() != QOhosView::ViewType::SubWindow)
+        return;
+
+    const bool platformHidden = !platformShown;
+    if (platformHidden && !window()->isVisible())
+        return;
+
+    auto states = windowStates();
+    if (states.testFlag(Qt::WindowMinimized) == platformHidden)
+        return;
+
+    states.setFlag(Qt::WindowMinimized, platformHidden);
+    setWindowStateFromOhos(states);
 }
 
 void QOhosFloatingWindow::handleWindowStatusChange(QOhosWindowProxy::WindowStatus evt)
@@ -415,7 +449,23 @@ void QOhosFloatingWindow::handleWindowVisibilityChange(bool visible)
     if (visible && m_windowMask.has_value())
         m_view->setWindowMask(QOhosWindowProxy::WindowMask{m_windowMask.value()});
 
-    setExposedFromOhos(visible);
+    setShownFromOhos(visible);
+}
+
+void QOhosFloatingWindow::setShownFromOhos(bool shown)
+{
+    m_shownFromOhos = shown;
+    setExposedFromOhos(shown && m_view->surfaceOrNull() != nullptr);
+    activateIfDeferredUntilExposed();
+}
+
+void QOhosFloatingWindow::activateIfDeferredUntilExposed()
+{
+    if (!isExposed())
+        return;
+
+    if (auto deferredActivationEvent = std::exchange(m_activationEventDeferredUntilExposed, std::nullopt))
+        handleWindowEvent(*deferredActivationEvent);
 }
 
 void QOhosFloatingWindow::handleAvoidAreaChanged(
@@ -450,6 +500,9 @@ void QOhosFloatingWindow::handleSurfaceStatusChanged(const std::optional<QSize> 
     bool hasSurface = m_view->surfaceOrNull() != nullptr;
     if (m_view->viewType() == QOhosView::ViewType::EmbeddedWindow) {
         setExposedFromOhos(hasSurface);
+    } else if (m_shownFromOhos && hasSurface != isExposed()) {
+        setExposedFromOhos(hasSurface);
+        activateIfDeferredUntilExposed();
     }
 
     if (hasSurface)
@@ -471,6 +524,9 @@ void QOhosFloatingWindow::handleWindowRectChanged(
         << "windowRectChanged window:" << window()
         << "rect:" << rectChangeOptions.rect
         << "reason:" << static_cast<int>(rectChangeOptions.reason);
+
+    if (rectChangeOptions.rect.size() != lastRequestedWindowFrameGeometry().size())
+        m_optSizeBeforeResizeRequest.reset();
 
     startAsyncWaitForNodeResizeIfNeeded();
 
@@ -523,9 +579,16 @@ void QOhosFloatingWindow::handleNodeResizeEvent(const QArkUi::QQtEmbeddedWindowN
     if (Q_UNLIKELY(!m_view))
         return;
 
-    if (m_view->viewType() != QOhosView::ViewType::EmbeddedWindow)
-        setWindowGeometryFromOhos(
-            QRect(areaChangeEvent.globalRelativeOffsetPixels, areaChangeEvent.screenGeometryPixels.size()));
+    if (m_view->viewType() != QOhosView::ViewType::EmbeddedWindow) {
+        const QSize size = areaChangeEvent.screenGeometryPixels.size();
+        if (size.isEmpty())
+            return;
+
+        if (size != m_optSizeBeforeResizeRequest) {
+            m_optSizeBeforeResizeRequest.reset();
+            setWindowGeometryFromOhos(QRect(areaChangeEvent.globalRelativeOffsetPixels, size));
+        }
+    }
 
     updateSafeAreaMargins();
 }
@@ -570,6 +633,8 @@ void QOhosFloatingWindow::updateSafeAreaMargins()
     // nodeScreenGeometryPixels() is the real content rect; drawableRect lies.
     const QRect frame = m_view->viewGeometry().frameGeometry;
     const QRect content = m_view->nodeScreenGeometryPixels();
+    if (!frame.contains(content))
+        return;
     const int alreadyTop = content.top() - frame.top();
     const int alreadyLeft = content.left() - frame.left();
     const int alreadyRight = frame.right() - content.right();

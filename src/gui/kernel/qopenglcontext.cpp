@@ -196,10 +196,6 @@ QOpenGLContext *QOpenGLContextPrivate::setCurrentContext(QOpenGLContext *context
 {
     QGuiGLThreadContext *threadContext = qwindow_context_storage()->localData();
     if (!threadContext) {
-        if (!QThread::currentThread()) {
-            qWarning("No QTLS available. currentContext won't work");
-            return nullptr;
-        }
         if (!context)
             return nullptr;
 
@@ -690,9 +686,10 @@ bool QOpenGLContext::makeCurrent(QSurface *surface)
     if (!isValid())
         return false;
 
-    if (Q_UNLIKELY(!qApp->testAttribute(Qt::AA_DontCheckOpenGLContextThreadAffinity)
-                   && thread() != QThread::currentThread())) {
-        qFatal("Cannot make QOpenGLContext current in a different thread");
+    if (Q_UNLIKELY(!qApp->testAttribute(Qt::AA_DontCheckOpenGLContextThreadAffinity))) {
+        QThread *thr = thread();
+        if (thr && !thr->isCurrentThread())
+            qFatal("Cannot make QOpenGLContext current in a different thread");
     }
 
     if (!surface) {
@@ -1118,12 +1115,8 @@ void QOpenGLContextGroupPrivate::removeContext(QOpenGLContext *ctx)
         }
     }
 
-    if (deleteObject) {
-        if (q->thread() == QThread::currentThread())
-            delete q; // Delete directly to prevent leak, refer to QTBUG-29056
-        else
-            q->deleteLater();
-    }
+    if (deleteObject)
+        QObjectPrivate::deleteInOwnThread(q);
 }
 
 void QOpenGLContextGroupPrivate::cleanup()

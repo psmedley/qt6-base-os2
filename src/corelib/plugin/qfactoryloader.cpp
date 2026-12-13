@@ -257,15 +257,6 @@ Q_GLOBAL_STATIC(QFactoryLoaderGlobals, qt_factoryloader_global)
 
 inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
 {
-    struct LibraryReleaser {
-        void operator()(QLibraryPrivate *library)
-        { if (library) library->release(); }
-    };
-
-    // If we've already loaded, skip it...
-    if (loadedPaths->hasSeen(path))
-        return;
-
     qCDebug(lcFactoryLoader) << "checking directory path" << path << "...";
 
     QDirListing plugins(path,
@@ -295,8 +286,7 @@ inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
         QLibraryPrivate::UniquePtr library;
         library.reset(QLibraryPrivate::findOrCreate(dirEntry.canonicalFilePath()));
         if (!library->isPlugin()) {
-            qCDebug(lcFactoryLoader) << library->errorString << Qt::endl
-                                     << "         not a plugin";
+            qCDebug(lcFactoryLoader) << "Not a valid plugin:" << library->errorString;
             continue;
         }
 
@@ -322,7 +312,10 @@ inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
         if (iid.startsWith(QStringLiteral("org.qt-project.Qt.QPA"))) {
             // QPA plugins must match Qt Major.Minor
             if (thisVersion != QtVersionNoPatch) {
-                qCDebug(lcFactoryLoader) << "Ignoring QPA plugin due to mismatching Qt versions" << QtVersionNoPatch << thisVersion;
+                qCDebug(lcFactoryLoader,
+                        "Ignoring QPA plugin due to mismatching Qt versions (%d.%d; current: %d.%d)",
+                        int(thisVersion) >> 16, int(thisVersion & 0xff00) >> 8,
+                        QT_VERSION_MAJOR, QT_VERSION_MINOR);
                 continue;
             }
         }
@@ -339,16 +332,13 @@ inline void QFactoryLoader::Private::updateSinglePath(const QString &path)
                 if (configsAreDifferent && thisConfigDoesNotMatchQt)
                     continue; // Existing library matches Qt's build config
 
-                // If the existing library was built with a future Qt version,
-                // whereas the one we're considering has a Qt version that fits
-                // better, we prioritize the better match.
+                // Prioritize the library with the highest version number.
+                // Since QLibraryPrivate::isPlugin() rejects any built with a
+                // future version, the highest possible here is the current
+                // version (the best match).
                 qint64 existingVersion = versionFromLib(existingLibrary);
-                if (existingVersion == QtVersionNoPatch)
-                    continue; // Prefer exact Qt version match
-                if (existingVersion < QtVersionNoPatch && thisVersion > QtVersionNoPatch)
-                    continue; // Better too old than too new
-                if (existingVersion < QtVersionNoPatch && thisVersion < existingVersion)
-                    continue; // Otherwise prefer newest
+                if (thisVersion <= existingVersion)
+                    continue;
             }
 
             keyMapEntry = library.get();
@@ -372,8 +362,11 @@ void QFactoryLoader::setLoadHints(QLibrary::LoadHints loadHints)
 void QFactoryLoader::update()
 {
 #ifdef QT_SHARED
-    if (!d->extraSearchPath.isEmpty())
+    QDuplicateTracker<QString, 4> loadedPaths;
+    if (!d->extraSearchPath.isEmpty()) {
+        std::ignore = loadedPaths.hasSeen(d->extraSearchPath);
         d->updateSinglePath(d->extraSearchPath);
+    }
 
     const QStringList paths = QCoreApplication::libraryPaths();
     for (const QString &pluginDir : paths) {
@@ -382,7 +375,8 @@ void QFactoryLoader::update()
 #else
         QString path = pluginDir + d->suffix;
 #endif
-        d->updateSinglePath(path);
+        if (!loadedPaths.hasSeen(path))
+            d->updateSinglePath(path);
     }
 #else
     qCDebug(lcFactoryLoader) << "ignoring" << d->iid
@@ -479,7 +473,6 @@ void QFactoryLoader::setExtraSearchPath(const QString &path)
             }
         }
         d->loadedLibraries.fill(false);
-        d->loadedPaths.emplace(); // hard-reset QDuplicateTracker
         d->libraries.clear();
         d->keyMap.clear();
         update();

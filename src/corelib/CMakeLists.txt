@@ -1287,6 +1287,13 @@ qt_internal_extend_target(Core CONDITION OHOS
         platform/ohos/qohospathutils.cpp platform/ohos/qohospathutils_p.h
         platform/ohos/qohosjstools.cpp
         platform/ohos/qohosjstools_p.h
+        platform/ohos/qohosjsonconversions.cpp platform/ohos/qohosjsonconversions_p.h
+        platform/ohos/qohosmemoizingjsthreadfetcher.cpp platform/ohos/qohosmemoizingjsthreadfetcher_p.h
+        platform/ohos/qharmonyjsonconversions.cpp platform/ohos/qharmonyjsonconversions.h
+        platform/ohos/qharmonyjscontext.cpp platform/ohos/qharmonyjscontext.h
+        platform/ohos/qharmonyappjscontext.cpp platform/ohos/qharmonyappjscontext.h
+        platform/ohos/qharmonyjsobjectref.cpp platform/ohos/qharmonyjsobjectref.h
+        platform/ohos/qharmonynativeinterface.cpp
     DEFINES
         NODE_ADDON_API_ENABLE_TYPE_CHECK_ON_AS
         NAPI_CPP_EXCEPTIONS
@@ -1645,6 +1652,13 @@ qt_internal_extend_target(Core CONDITION WASM
         platform/wasm/qwasmsuspendresumecontrol.cpp platform/wasm/qwasmsuspendresumecontrol_p.h
         platform/wasm/qwasmlocalfileengine.cpp platform/wasm/qwasmlocalfileengine_p.h
         kernel/qeventdispatcher_wasm.cpp kernel/qeventdispatcher_wasm_p.h
+)
+
+qt_internal_extend_target(Core CONDITION QT_FEATURE_hitrace
+    SOURCES
+        tracing/qhitrace.cpp tracing/qhitrace_p.h
+    LIBRARIES
+        hitrace_ndk.z
 )
 
 qt_internal_extend_target(Core CONDITION QT_FEATURE_ctf

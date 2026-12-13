@@ -393,8 +393,18 @@ void tst_QCoreApplication::libraryPaths()
 #endif
 }
 
+// Later tests create applications that must find their plugins again.
+static auto scopedPluginPathRestore()
+{
+    return qScopeGuard([oldPath = qgetenv("QT_PLUGIN_PATH")] {
+        QVERIFY(oldPath.isNull() ? qunsetenv("QT_PLUGIN_PATH")
+                                 : qputenv("QT_PLUGIN_PATH", oldPath));
+    });
+}
+
 void tst_QCoreApplication::libraryPaths_qt_plugin_path()
 {
+    const auto restorePluginPath = scopedPluginPathRestore();
     int argc = 1;
 
     QCoreApplication app(argc, &argv0);
@@ -410,8 +420,9 @@ void tst_QCoreApplication::libraryPaths_qt_plugin_path()
 
 void tst_QCoreApplication::libraryPaths_qt_plugin_path_2()
 {
+    const auto restorePluginPath = scopedPluginPathRestore();
 #ifdef Q_OS_UNIX
-    QByteArray validPath = QDir("/tmp").canonicalPath().toLatin1();
+    QByteArray validPath = QDir(QDir::tempPath()).canonicalPath().toLatin1();
     QByteArray nonExistentPath = "/nonexistent";
     QByteArray pluginPath = validPath + ':' + nonExistentPath;
 #elif defined(Q_OS_WIN)
@@ -787,6 +798,57 @@ void tst_QCoreApplication::deliverInDefinedOrder()
 void tst_QCoreApplication::applicationPid()
 {
     QVERIFY(QCoreApplication::applicationPid() > 0);
+}
+
+void tst_QCoreApplication::applicationFilePathIsCanonical_data()
+{
+    QTest::addColumn<bool>("throughDirectory");
+
+    QTest::newRow("symlinked executable") << false;
+    QTest::newRow("symlinked directory") << true;
+}
+
+void tst_QCoreApplication::applicationFilePathIsCanonical()
+{
+#if !QT_CONFIG(process)
+    QSKIP("No QProcess in this build.");
+#elif defined(Q_OS_WIN)
+    QSKIP("QFile::link() creates a .lnk here, which cannot be executed; "
+          "this would need a junction.");
+#elif defined(Q_OS_ANDROID) || defined(Q_OS_HARMONY)
+    QSKIP("Skipped: cannot launch the helper.");
+#else
+    QFETCH(bool, throughDirectory);
+
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);        // QFINDTESTDATA needs one
+
+    const QFileInfo helper(QFINDTESTDATA("apphelper"));
+    QVERIFY2(helper.exists(), "Could not find the apphelper executable");
+
+    QTemporaryDir dir;
+    QVERIFY2(dir.isValid(), qPrintable(dir.errorString()));
+
+    // the symlink is either the executable itself or the directory holding it
+    QString program = dir.filePath("symlink");
+    const QString target = throughDirectory ? helper.absolutePath()
+                                            : helper.absoluteFilePath();
+    QVERIFY2(QFile::link(target, program),
+             qPrintable(QStringLiteral("%1 -> %2").arg(program, target)));
+    if (throughDirectory)
+        program += u'/' + helper.fileName();
+
+    // start the helper by an absolute path that goes through the symlink
+    QProcess process;
+    process.start(program, { "printApplicationFilePath" });
+    QVERIFY2(process.waitForFinished(5000), qPrintable(process.errorString()));
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.readAllStandardError(), QByteArray());
+    QCOMPARE(process.exitCode(), 0);
+
+    const QString reported = QString::fromLocal8Bit(process.readAllStandardOutput().trimmed());
+    QCOMPARE(reported, helper.canonicalFilePath());
+#endif
 }
 
 #ifdef QT_BUILD_INTERNAL
@@ -1235,6 +1297,97 @@ void tst_QCoreApplication::QTBUG31606_QEventDestructorDeadLock()
     QVERIFY(spy.recordedEvents.contains(QEvent::User + 2));
 }
 
+// The pending events used to be destroyed while QThreadData::postEventList.mutex was
+// held, so an event destructor that posts self-deadlocked on that non-recursive mutex.
+void tst_QCoreApplication::eventDestructorDeadLockAtAppDestruction()
+{
+    static int liveEvents = 0;
+
+    class RepostingEvent : public QEvent
+    {
+    public:
+        explicit RepostingEvent(QObject *receiver, int depth)
+            : QEvent(QEvent::Type(QEvent::User + 1)), m_receiver(receiver), m_depth(depth)
+        {
+            ++liveEvents;
+        }
+
+        ~RepostingEvent() override
+        {
+            --liveEvents;
+            if (m_depth > 0 && m_receiver)
+                QCoreApplication::postEvent(m_receiver,
+                                            new RepostingEvent(m_receiver, m_depth - 1));
+        }
+
+        RepostingEvent *clone() const override { Q_UNREACHABLE_RETURN(nullptr); }
+
+    private:
+        const QPointer<QObject> m_receiver;
+        const int m_depth;
+    };
+
+    QObject receiver; // must outlive the application
+    {
+        int argc = 1;
+        char *argv[] = { const_cast<char *>(QTest::currentAppName()) };
+        TestApplication app(argc, argv);
+
+        QCoreApplication::postEvent(&receiver, new RepostingEvent(&receiver, 2));
+        QCOMPARE(liveEvents, 1);
+    }
+
+    // not just the original event: the ones its destructor posted must be gone too
+    QCOMPARE(liveEvents, 0);
+#ifdef QT_BUILD_INTERNAL
+    QCOMPARE(qGlobalPostedEventsCount(), 0);
+#endif
+}
+
+// same, with the deleteLater() that a QObject tied to a refcount would use
+void tst_QCoreApplication::eventDestructorDeleteLaterAtAppDestruction()
+{
+    class DeleteLaterEvent : public QEvent
+    {
+    public:
+        explicit DeleteLaterEvent(QObject *target)
+            : QEvent(QEvent::Type(QEvent::User + 1)), m_target(target)
+        {
+        }
+
+        ~DeleteLaterEvent() override
+        {
+            if (m_target)
+                m_target->deleteLater();
+        }
+
+        DeleteLaterEvent *clone() const override { Q_UNREACHABLE_RETURN(nullptr); }
+
+    private:
+        const QPointer<QObject> m_target;
+    };
+
+    QObject receiver; // must outlive the application
+    QPointer victim = new QObject; // owned by nothing: see the QVERIFY below
+    auto cleanup = qScopeGuard([&]{
+        delete victim;
+    });
+
+    {
+        int argc = 1;
+        char *argv[] = { const_cast<char *>(QTest::currentAppName()) };
+        TestApplication app(argc, argv);
+
+        QCoreApplication::postEvent(&receiver, new DeleteLaterEvent(victim));
+    }
+
+#ifdef QT_BUILD_INTERNAL
+    QCOMPARE(qGlobalPostedEventsCount(), 0);
+#endif
+    // deferred deletes are destroyed, not delivered, at application destruction
+    QVERIFY(victim);
+}
+
 // this is almost identical to sendEventsOnProcessEvents
 void tst_QCoreApplication::applicationEventFilters_mainThread()
 {
@@ -1358,6 +1511,9 @@ void tst_QCoreApplication::theMainThread()
 #if defined(Q_OS_HARMONY)
     QSKIP("Skipped on OHOS: QPA sets theMainThread early to prevent the JS thread from being "
           "misregistered as Qt's main thread during initialization");
+#elif defined(Q_OS_ANDROID)
+    QSKIP("Skipped on Android: the platform adopts and names Qt's main thread before "
+          "calling main()");
 #endif
     QVERIFY2(theMainThreadWasUnset, "Something set the theMainThread before main()");
     QVERIFY(theMainThreadIsSet()); // we have at LEAST one QObject alive: tst_QCoreApplication

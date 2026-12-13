@@ -780,9 +780,10 @@ bool QTimeZonePrivate::isValidId(QByteArrayView ianaId)
       Main rules for defining TZ/IANA names, as per
       https://www.iana.org/time-zones/repository/theory.html, are:
        1. Use only valid POSIX file name components
-       2. Within a file name component, use only ASCII letters, `.', `-' and `_'.
-       3. Do not use digits (except in a [+-]\d+ suffix, when used).
-       4. A file name component must not exceed 14 characters or start with `-'
+       2. Do not use the file name components "." and "..".
+       3. Within a file name component, use only ASCII letters, `.', `-' and `_'.
+       4. Do not use digits (except in a [+-]\d+ suffix, when used).
+       5. A file name component must not exceed 14 characters or start with `-'
 
       However, the rules are really guidelines - a later one says
        - Do not change established names if they only marginally violate the
@@ -825,19 +826,27 @@ bool QTimeZonePrivate::isValidId(QByteArrayView ianaId)
     const int MaxSectionLength = 14;
 #endif
     int sectionLength = 0;
+    int sectionDots = 0;
+    const auto sectionIsSane = [](int sectionLength, int sectionDots) {
+        if (sectionLength < MinSectionLength || sectionLength > MaxSectionLength)
+            return false; // violates (4)
+        return sectionLength != sectionDots;
+    };
     for (const char *it = ianaId.begin(), * const end = ianaId.end(); it != end; ++it, ++sectionLength) {
         const char ch = *it;
         if (ch == '/') {
-            if (sectionLength < MinSectionLength || sectionLength > MaxSectionLength)
-                return false; // violates (4)
+            if (!sectionIsSane(sectionLength, sectionDots))
+                return false;
             sectionLength = -1;
+            sectionDots = 0;
         } else if (ch == '-') {
             if (sectionLength == 0)
                 return false; // violates (4)
+        } else if (ch == '.') {
+            ++sectionDots;
         } else if (!isAsciiLower(ch)
                 && !isAsciiUpper(ch)
                 && !(ch == '_')
-                && !(ch == '.')
                    // Should ideally check these only happen as an offset:
                 && !isAsciiDigit(ch)
                 && !(ch == '+')
@@ -845,9 +854,7 @@ bool QTimeZonePrivate::isValidId(QByteArrayView ianaId)
             return false; // violates (2)
         }
     }
-    if (sectionLength < MinSectionLength || sectionLength > MaxSectionLength)
-        return false; // violates (4)
-    return true;
+    return sectionIsSane(sectionLength, sectionDots);
 }
 
 QString QTimeZonePrivate::isoOffsetFormat(int offsetFromUtc, QTimeZone::NameType mode)
@@ -987,8 +994,11 @@ findUtcOffsetPrefix(QStringView text, const QLocale &locale)
 
     constexpr int MaxOffsetSeconds
         = qMax(QTimeZone::MaxUtcOffsetSecs, -QTimeZone::MinUtcOffsetSecs);
-    if (!ok || (hour * 60 + minute) * 60 > MaxOffsetSeconds)
+    int seconds = (hour * 60 + minute) * 60;
+    if (!ok || seconds > MaxOffsetSeconds)
         return {}; // Let the zone-name scan find UTC or GMT prefix as a zone name.
+    if (sign == '-')
+        seconds = -seconds;
 
     // Transform offset into the form the QTimeZone constructor prefers:
     char buffer[26];
@@ -1002,8 +1012,7 @@ findUtcOffsetPrefix(QStringView text, const QLocale &locale)
         std::snprintf(buffer, sizeof(buffer), "UTC%c%02u", sign, hour);
 
     return { QByteArray(buffer, qstrnlen(buffer, sizeof(buffer))),
-             3 + signLen + minEnd,
-             QTimeZone::GenericTime };
+             3 + signLen + minEnd, QTimeZone::GenericTime, seconds };
 }
 
 QTimeZonePrivate::NamePrefixMatch
@@ -1288,6 +1297,12 @@ public:
     // recognising its representation in an offset text straightforward.
     static constexpr qint32 OffsetMagnitude = 38245; // 10h 37m 25s in seconds.
     static constexpr QByteArrayView hourAscii{"10"}, minuteAscii{"37"}, secondAscii{"25"};
+
+    bool compare(QStringView str)
+    {
+        reset();
+        return txt.size() >= str.size() && textMatch(str, 0, str.size(), str.size());
+    }
 
     auto match(QStringView str, const QList<qsizetype> &strPat,
                const QLocaleData *locData, char signChar);
@@ -1713,6 +1728,7 @@ findOffsetPrefixImpl(QStringView text, const QLocale &locale,
         }
         Q_UNREACHABLE_RETURN(false);
     };
+    QString bestCandidate; // The displayName() for which best was a match.
 
     /* Scan with locale-appropriate digits first, then with ASCII (C-locale)
        digits, if different. Note that both scan's use the locale-appropriate
@@ -1732,13 +1748,12 @@ findOffsetPrefixImpl(QStringView text, const QLocale &locale,
 
         // Updates best if it finds a better match.
         // Returns true if candidate uses digitLocale's digits.
-        const auto consider = [&best, &aligner, txtSign = textPattern.sign, digitLocale]
-            (QStringView candidate, char sign, QTimeZone::TimeType season) {
-            const auto idForOffset = [sign](int offsetSeconds) -> QByteArray {
+        const auto consider = [&best, &aligner, &bestCandidate,
+                               txtSign = textPattern.sign, digitLocale]
+            (const QString &candidate, char sign, QTimeZone::TimeType season) {
+            const auto idForOffset = [](int offsetSeconds) -> QByteArray {
                 if (!offsetSeconds)
                     return "UTC";
-                if (sign == '-')
-                    offsetSeconds = -offsetSeconds;
                 return QTimeZonePrivate::isoOffsetFormat(offsetSeconds,
                                                          QTimeZone::OffsetName).toLatin1();
             };
@@ -1755,8 +1770,13 @@ findOffsetPrefixImpl(QStringView text, const QLocale &locale,
                 (pat.sign & sign) != sign || (txtSign & sign) == sign) {
                 const auto parsed = aligner.match(
                     candidate, pat.pattern, localeDataFor(pat), pat.sign);
-                if (parsed && parsed.length > best.nameLength)
-                    best = { idForOffset(parsed.offset), parsed.length, season };
+                if (parsed && parsed.length > best.nameLength) {
+                    // Formally, ISO 8601 does not allow a minus sign on a 0
+                    // offset, but parsing is allowed to be permissive.
+                    const int offset = sign == '-' ? -parsed.offset : parsed.offset;
+                    best = { idForOffset(offset), parsed.length, season, offset };
+                    bestCandidate = candidate;
+                }
                 return pat.digitsAreLocale;
             }
             return false;
@@ -1771,18 +1791,20 @@ findOffsetPrefixImpl(QStringView text, const QLocale &locale,
                     continue;
                 if (const QString pos = positive.displayName(season, format, locale);
                     pos.size() > best.nameLength) {
-                    if (consider(pos, '+', season))
+                    if (pos != bestCandidate && consider(pos, '+', season))
                         nativeSeen = true;
                 }
                 if (const QString neg = negative.displayName(season, format, locale);
                     neg.size() > best.nameLength) {
-                    if (consider(neg, '-', season))
+                    if (neg != bestCandidate && consider(neg, '-', season))
                         nativeSeen = true;
                 }
                 if (const QString nul = greenwich.displayName(season, format, locale);
                     nul.size() > best.nameLength) {
-                    if (text.startsWith(nul))
-                        best = { "UTC"_ba, nul.size() };
+                    if (nul != bestCandidate && aligner.compare(nul)) {
+                        best = { "UTC"_ba, nul.size(), QTimeZone::GenericTime, 0 };
+                        bestCandidate = nul;
+                    }
                 }
                 if (best.nameLength == text.size()) // Shortcut when fully matched.
                     return best;
@@ -1827,18 +1849,41 @@ QTimeZonePrivate::findLongUtcPrefix(QStringView text)
                 return index < text.size() && isAsciiDigit(text[index].unicode());
             };
             qsizetype length = 3;
+            constexpr int MaxGroups = 3;
             int groups = 0; // Number of groups of digits seen (allow up to three).
+            int fields[MaxGroups] = {0, 0, 0};
             do {
                 // text[length] is sign or the colon after last digit-group.
                 Q_ASSERT(length < text.size());
-                if (!digitAt(length + 1) || (groups && !digitAt(length + 2)))
+                if (!digitAt(length + 1))
                     break;
-                length += digitAt(length + 2) ? 3 : 2;
-            } while (++groups < 3 && length < text.size() && text[length] == u':');
-            if (length > 4)
-                return { text.first(length).toLatin1(), length, QTimeZone::GenericTime };
+                QStringView tail = text.sliced(length + 1);
+                qsizetype digits = digitAt(length + 2) ? 2 : 1;
+                // Fields after hour must have two digits:
+                const qsizetype minDigits = groups ? 2 : 1;
+                while (digits >= minDigits) {
+                    bool ok = false;
+                    const unsigned short field = tail.first(digits).toUShort(&ok);
+                    if (ok && field < (groups ? 60 : 24)) {
+                        fields[groups] = field;
+                        break;
+                    }
+                    // On failure, drop a digit and (if any remain) try again:
+                    --digits;
+                }
+                if (digits < minDigits)
+                    break;
+                // Consume sign or colon and digits that make up this field:
+                length += 1 + digits;
+            } while (++groups < MaxGroups && length < text.size() && text[length] == u':');
+            if (length > 4) {
+                int offset = (fields[0] * 60 + fields[1]) * 60 + fields[2];
+                if (text[3] == u'-')
+                    offset = -offset;
+                return { text.first(length).toLatin1(), length, QTimeZone::GenericTime, offset };
+            }
         }
-        return { utcQByteArray(), 3, QTimeZone::GenericTime };
+        return { utcQByteArray(), 3 };
     }
 
     return {};

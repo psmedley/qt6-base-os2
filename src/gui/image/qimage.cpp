@@ -1201,9 +1201,12 @@ static void copyMetadata(QImage *dst, const QImage &src)
     \overload
 
     The returned image is copied from the position (\a x, \a y) in
-    this image, and will always have the given \a width and \a height.
-    In areas beyond this image, pixels are set to 0.
+    this image, and has the given \a width and \a height. In areas
+    beyond this image, pixels are set to 0.
 
+    Returns a null image if this image is null, if the rectangle
+    described by \a x, \a y, \a width, and \a height is empty but
+    not null, or if the image can't be allocated.
 */
 
 /*!
@@ -1212,8 +1215,8 @@ static void copyMetadata(QImage *dst, const QImage &src)
     Returns a sub-area of the image as a new image.
 
     The returned image is copied from the position (\a
-    {rectangle}.x(), \a{rectangle}.y()) in this image, and will always
-    have the size of the given \a rectangle.
+    {rectangle}.x(), \a{rectangle}.y()) in this image, and has the
+    size of the given \a rectangle.
 
     In areas beyond this image, pixels are set to 0. For 32-bit RGB
     images, this means black; for 32-bit ARGB images, this means
@@ -1224,7 +1227,10 @@ static void copyMetadata(QImage *dst, const QImage &src)
     If the given \a rectangle is a null rectangle the entire image is
     copied.
 
-    \sa QImage()
+    Returns a null image if this image is null, if \a rectangle is
+    empty but not null, or if the image can't be allocated.
+
+    \sa QImage(), QRect::isNull(), QRect::isEmpty()
 */
 QImage Q_TRACE_INSTRUMENT(qtgui) QImage::copy(const QRect& r) const
 {
@@ -3161,6 +3167,12 @@ QImage Q_TRACE_INSTRUMENT(qtgui) QImage::createAlphaMask(Qt::ImageConversionFlag
         return convertToFormat(Format_Indexed8, flags).createAlphaMask(flags);
     }
 
+    if (d->format != Format_Indexed8 && d->format != Format_ARGB32
+        && d->format != Format_ARGB32_Premultiplied) {
+        // dither_to_Mono() only reads alpha from a color table or from ARGB32 pixels.
+        return convertToFormat(Format_ARGB32_Premultiplied, flags).createAlphaMask(flags);
+    }
+
     QImage mask(d->width, d->height, Format_MonoLSB);
     if (!mask.isNull()) {
         dither_to_Mono(mask.d, d, flags, true);
@@ -3992,6 +4004,27 @@ bool QImageData::doImageIO(const QImage *image, QImageWriter *writer, int qualit
         qWarning("QImage::save: failed to write image - %s", qPrintable(writer->errorString()));
 #endif
     return result;
+}
+
+bool QImageData::isWithinIOAllocationLimit(int width, int height, QImage::Format format,
+                                           const char *context)
+{
+    if (const int mbLimit = QImageReader::allocationLimit()) {
+        qsizetype depth = qMax(qt_depthForFormat(format), 32); // Effective gui depth = 32
+        QImageData::ImageSizeParameters szp =
+                QImageData::calculateImageParameters(width, height, depth);
+        if (!szp.isValid())
+            return false;
+        const qsizetype mb = szp.totalSize >> 20;
+        if (mb > mbLimit || (mb == mbLimit && szp.totalSize % (1 << 20))) {
+            if (context) {
+                qCWarning(lcImageIo, "%s: Rejecting image as it exceeds the current "
+                                     "allocation limit of %i megabytes", context, mbLimit);
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 /*****************************************************************************
@@ -4888,8 +4921,8 @@ QImage Q_TRACE_INSTRUMENT(qtgui) QImage::transformed(const QTransform &matrix, Q
     const int hs = height();
 
     // target image data
-    int wd;
-    int hd;
+    qreal wdf;
+    qreal hdf;
 
     // compute size of target image
     QTransform mat = trueMatrix(matrix, ws, hs);
@@ -4902,16 +4935,9 @@ QImage Q_TRACE_INSTRUMENT(qtgui) QImage::transformed(const QTransform &matrix, Q
         else if (mat.m11() == -1. && mat.m22() == -1.)
             return rotated180(*this);
 
-        hd = qRound(qAbs(mat.m22()) * hs);
-        wd = qRound(qAbs(mat.m11()) * ws);
+        hdf = qAbs(mat.m22()) * hs;
+        wdf = qAbs(mat.m11()) * ws;
         scale_xform = true;
-        // The paint-based scaling is only bilinear, and has problems
-        // with scaling smoothly more than 2x down.
-        if (hd * 2 < hs || wd * 2 < ws)
-            nonpaintable_scale_xform = true;
-        // We cannot paint on a CMYK image, so don't try to do so
-        if (format() == QImage::Format_CMYK8888)
-            nonpaintable_scale_xform = true;
     } else {
         if (mat.type() <= QTransform::TxRotate && mat.m11() == 0 && mat.m22() == 0) {
             if (mat.m12() == 1. && mat.m21() == -1.)
@@ -4922,10 +4948,25 @@ QImage Q_TRACE_INSTRUMENT(qtgui) QImage::transformed(const QTransform &matrix, Q
 
         QPolygonF a(QRectF(0, 0, ws, hs));
         a = mat.map(a);
-        QRect r = a.boundingRect().toAlignedRect();
-        wd = r.width();
-        hd = r.height();
+        const QRectF r = a.boundingRect();
+        wdf = std::ceil(r.right()) - std::floor(r.left());
+        hdf = std::ceil(r.bottom()) - std::floor(r.top());
         complex_xform = true;
+    }
+
+    if (!(wdf < INT_MAX && hdf < INT_MAX)) // also rejects NaN
+        return QImage();
+    const int wd = qRound(wdf);
+    const int hd = qRound(hdf);
+
+    if (scale_xform) {
+        // The paint-based scaling is only bilinear, and has problems
+        // with scaling smoothly more than 2x down.
+        if (qint64(hd) * 2 < hs || qint64(wd) * 2 < ws)
+            nonpaintable_scale_xform = true;
+        // We cannot paint on a CMYK image, so don't try to do so
+        if (format() == QImage::Format_CMYK8888)
+            nonpaintable_scale_xform = true;
     }
 
     if (wd == 0 || hd == 0)
@@ -4954,7 +4995,7 @@ QImage Q_TRACE_INSTRUMENT(qtgui) QImage::transformed(const QTransform &matrix, Q
         // Otherwise only use it when the scaling factor demands it, or the image is large enough to scale multi-threaded
         if (nonpaintable_scale_xform
 #if QT_CONFIG(qtgui_threadpool)
-            || (ws * hs) >= (1<<20)
+            || qint64(ws) * hs >= (1 << 20)
 #endif
             ) {
             QImage scaledImage;
@@ -5074,10 +5115,9 @@ QImage Q_TRACE_INSTRUMENT(qtgui) QImage::transformed(const QTransform &matrix, Q
 
 QTransform QImage::trueMatrix(const QTransform &matrix, int w, int h)
 {
-    const QRectF rect(0, 0, w, h);
-    const QRect mapped = matrix.mapRect(rect).toAlignedRect();
-    const QPoint delta = mapped.topLeft();
-    return matrix * QTransform().translate(-delta.x(), -delta.y());
+    const QRectF mapped = matrix.mapRect(QRectF(0, 0, w, h));
+    // Same as toAlignedRect().topLeft(), but safe from int overflow:
+    return matrix * QTransform().translate(-std::floor(mapped.left()), -std::floor(mapped.top()));
 }
 
 /*!

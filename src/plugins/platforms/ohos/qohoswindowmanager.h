@@ -4,13 +4,13 @@
 #ifndef QOHOSWINDOWMANAGER_H
 #define QOHOSWINDOWMANAGER_H
 
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/qpoint.h>
 #include <QtCore/qrect.h>
 #include <QtCore/qstringlist.h>
 #include <QtCore/qstring.h>
-#include <qohosenums.h>
-#include <qohosplugincore.h>
+#include <qohosqpaenums.h>
 #include <functional>
 #include <optional>
 
@@ -19,7 +19,7 @@ QT_BEGIN_NAMESPACE
 namespace QOhosWindowManager
 {
 
-using DocumentSelectMode = QtOhos::enums::ohos::file::picker::DocumentSelectMode;
+using DocumentSelectMode = QtOhosQpa::enums::ohos::file::picker::DocumentSelectMode;
 
 enum class ResultMultiplicity {
     SINGLE,

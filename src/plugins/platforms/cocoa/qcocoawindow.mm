@@ -21,6 +21,8 @@
 #include <QtCore/private/qcore_mac_p.h>
 #include <qwindow.h>
 #include <private/qwindow_p.h>
+#include <QtGui/private/qpointingdevice_p.h>
+#include <QtGui/private/qeventpoint_p.h>
 #include <qpa/qwindowsysteminterface.h>
 #include <qpa/qplatformscreen.h>
 #include <QtGui/private/qcoregraphics_p.h>
@@ -819,7 +821,7 @@ void QCocoaWindow::setWindowFlags(Qt::WindowFlags flags)
         const bool expandedClientAreaChanged = (
             (newMask & NSWindowStyleMaskFullSizeContentView) !=
             (m_view.window.styleMask & NSWindowStyleMaskFullSizeContentView));
-        const auto frameGeometry = window()->frameGeometry();
+        const QRect frameGeometry = geometry().marginsAdded(frameMargins());
 
         m_view.window.styleMask = newMask;
 
@@ -1935,7 +1937,7 @@ void QCocoaWindow::removePopupMonitor()
 
 void QCocoaWindow::setupPopupMonitor()
 {
-    // we open a popup window while we are not active. None of our existing event
+    // If we open a popup window while we are not active none of our existing event
     // handlers will get called if the user now clicks anywhere outside the application
     // or activates another window. Use a global event monitor to watch for mouse
     // presses, and close popups. We also want mouse tracking in the popup to work, so
@@ -1967,16 +1969,26 @@ void QCocoaWindow::setupPopupMonitor()
             }
         }];
     }
-    // The activation observer also gets called when we become active because the user clicks
-    // into the popup. This should not close the popup, so QCocoaApplicationDelegate's
-    // applicationDidBecomeActive implementation removes this observer.
+    // Similarly, if another application is activated while our non-active application is
+    // showing a popup, we want to hide the popup. Except if the activated application is
+    // our own, which might happen for example if a popup is shown during startup, before
+    // our logic to activate the app on launch runs in applicationDidFinishLaunching, or
+    // simply because the user clicks into the popup, thereby activating our app. Once
+    // our app is active the observer is no longer needed, so we remove it.
     if (!s_applicationActivationObserver) {
-        s_applicationActivationObserver = [[[NSWorkspace sharedWorkspace] notificationCenter]
-                                            addObserverForName:NSWorkspaceDidActivateApplicationNotification
-                                                        object:nil queue:nil
-                                                    usingBlock:^(NSNotification *){
-            closeAllPopups();
-        }];
+        s_applicationActivationObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *notification) {
+                    NSRunningApplication *activatedApp = notification.userInfo[NSWorkspaceApplicationKey];
+                    if ([activatedApp isEqual:NSRunningApplication.currentApplication]) {
+                        [NSWorkspace.sharedWorkspace.notificationCenter
+                            removeObserver:s_applicationActivationObserver];
+                        s_applicationActivationObserver = nil;
+                        return;
+                    }
+                    closeAllPopups();
+                }
+            ];
     }
 }
 
@@ -1991,7 +2003,7 @@ QCocoaNSWindow *QCocoaWindow::createNSWindow()
 
     QScreen *targetScreen = nullptr;
     for (QScreen *screen : QGuiApplication::screens()) {
-        if (screen->geometry().contains(rect.topLeft())) {
+        if (screen->handle()->geometry().contains(rect.topLeft())) {
             targetScreen = screen;
             break;
         }
@@ -2008,8 +2020,8 @@ QCocoaNSWindow *QCocoaWindow::createNSWindow()
         styleMask = NSWindowStyleMaskBorderless;
     }
 
-    rect.translate(-targetScreen->geometry().topLeft());
     auto *targetCocoaScreen = static_cast<QCocoaScreen *>(targetScreen->handle());
+    rect.translate(-targetCocoaScreen->geometry().topLeft());
     NSRect contentRect = QCocoaScreen::mapToNative(rect, targetCocoaScreen);
 
     if (targetScreen->primaryOrientation() == Qt::PortraitOrientation) {
@@ -2017,7 +2029,7 @@ QCocoaNSWindow *QCocoaWindow::createNSWindow()
         // a window to be created within the area of the screen that has a Y coordinate (I quadrant)
         // higher than the height of the screen in its non-rotated state (including a magic padding
         // of 24 points), unless the window is created with the NSWindowStyleMaskBorderless style mask.
-        if (styleMask && (contentRect.origin.y + 24 > targetScreen->geometry().width())) {
+        if (styleMask && (contentRect.origin.y + 24 > targetCocoaScreen->geometry().width())) {
             qCDebug(lcQpaWindow) << "Window positioned on portrait screen."
                 << "Adjusting style mask during creation";
             styleMask = NSWindowStyleMaskBorderless;
@@ -2170,13 +2182,46 @@ void QCocoaWindow::setWindowCursor(NSCursor *cursor)
     }
 }
 
-void QCocoaWindow::registerTouch(bool enable)
+/*!
+    Register if a window should generate trackpad touch events.
+
+    Enabling trackpad touch events has implications for delivery
+    of other events, for example by causing scrolling event lag.
+
+    The registration is ref-counted: multiple clients can enable
+    touch events, which then will be delivered until all clients
+    deregister.
+*/
+void QCocoaWindow::enableTrackpadTouchDelivery(bool enable)
 {
-    m_registerTouchCount += enable ? 1 : -1;
-    if (enable && m_registerTouchCount == 1)
+    m_registeredTrackpadTouchConsumers += enable ? 1 : -1;
+    updateAllowedTouchTypes();
+}
+
+void QCocoaWindow::updateAllowedTouchTypes()
+{
+    bool allowingTrackpadTouch = m_view.allowedTouchTypes & NSTouchTypeMaskIndirect;
+    if (m_registeredTrackpadTouchConsumers > 0 && !allowingTrackpadTouch) {
+        qCDebug(lcQpaTouch) << "Enabling trackpad touches for" << m_view;
         m_view.allowedTouchTypes |= NSTouchTypeMaskIndirect;
-    else if (m_registerTouchCount == 0)
+    } else if (!m_registeredTrackpadTouchConsumers && allowingTrackpadTouch) {
+        const auto devices = QInputDevice::devices();
+        for (const auto *device : devices) {
+            if (device->type() != QInputDevice::DeviceType::TouchPad)
+                continue;
+            const auto *pointingDevice = static_cast<const QPointingDevice *>(device);
+            const auto *devicePriv = QPointingDevicePrivate::get(pointingDevice);
+            for (const auto &[pointId, point] : std::as_const(devicePriv->activePoints)) {
+                if (QMutableEventPoint::window(point.eventPoint) == window()) {
+                    qCDebug(lcQpaTouch) << "Deferring allowed touch type update for"
+                            << m_view << "due to still active" << point.eventPoint;
+                    return;
+                }
+            }
+        }
+        qCDebug(lcQpaTouch) << "Disabling trackpad touches for" << m_view;
         m_view.allowedTouchTypes &= ~NSTouchTypeMaskIndirect;
+    }
 }
 
 qreal QCocoaWindow::devicePixelRatio() const

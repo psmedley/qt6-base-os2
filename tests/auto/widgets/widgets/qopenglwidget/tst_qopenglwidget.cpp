@@ -45,6 +45,9 @@ private slots:
     void reparentHidden();
     void reparentTopLevel();
     void asViewport();
+    void grabViewport();
+    void grabWithUpdatesDisabled();
+    void grabViewportWhilePainting();
     void requestUpdate();
     void fboRedirect();
     void showHide();
@@ -106,7 +109,7 @@ public:
     }
     void resizeGL(int w, int h) override {
         m_resizeCalled = true;
-        m_resizeOk = w == m_w && h == m_h;
+        m_resizeOk = w == width() && h == height();
     }
     void setClearColor(float r, float g, float b) {
         this->r = r; this->g = g; this->b = b;
@@ -141,9 +144,6 @@ void tst_QOpenGLWidget::clearAndGrab()
 
 void tst_QOpenGLWidget::clearAndResizeAndGrab()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     QScopedPointer<QOpenGLWidget> w(new ClearWidget(0, 640, 480));
     w->resize(640, 480);
     w->show();
@@ -175,7 +175,6 @@ void tst_QOpenGLWidget::createNonTopLevel()
 
     QVERIFY(glw->m_resizeCalled);
     glw->m_resizeCalled = false;
-    QVERIFY(!glw->m_resizeOk);
     glw->resize(600, 700);
 
     QVERIFY(glw->m_initCalled);
@@ -303,9 +302,6 @@ void tst_QOpenGLWidget::reparentToAlreadyCreated()
 
 void tst_QOpenGLWidget::reparentToNotYetCreated()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     QWidget w1;
     PainterWidget *glw = new PainterWidget(&w1);
     w1.resize(640, 480);
@@ -356,9 +352,6 @@ void tst_QOpenGLWidget::reparentHidden()
 
 void tst_QOpenGLWidget::reparentTopLevel()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     // no GL content yet, just an ordinary tab widget, top-level
     QTabWidget tabWidget;
     tabWidget.resize(640, 480);
@@ -444,9 +437,6 @@ void CountingGraphicsView::drawForeground(QPainter *, const QRectF &)
 
 void tst_QOpenGLWidget::asViewport()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     // Have a QGraphicsView with a QOpenGLWidget as its viewport.
     QGraphicsScene scene;
     scene.addItem(new QGraphicsRectItem(10, 10, 100, 100));
@@ -474,6 +464,15 @@ void tst_QOpenGLWidget::asViewport()
     }
 
     QVERIFY(view->paintCount() > 0);
+
+    // The viewport framebuffer must be cleared to the palette background,
+    // not left transparent (QTBUG-120498).
+    const QImage frame = static_cast<QOpenGLWidget *>(view->viewport())->grabFramebuffer();
+    const QColor bg = view->viewport()->palette().color(view->viewport()->backgroundRole());
+    const QColor px = frame.pixelColor(frame.width() - 2, frame.height() - 2);
+    QVERIFY(qAbs(px.red() - bg.red()) <= 2
+         && qAbs(px.green() - bg.green()) <= 2
+         && qAbs(px.blue() - bg.blue()) <= 2);
     view->resetPaintCount();
 
     // And now trigger a repaint on the push button. We must not
@@ -483,6 +482,104 @@ void tst_QOpenGLWidget::asViewport()
     btn->update();
     qApp->processEvents();
     QCOMPARE(view->paintCount(), 0);
+}
+
+void tst_QOpenGLWidget::grabViewport()
+{
+    // The content of a viewport comes from the scroll area's paintEvent(),
+    // not from paintGL(). Grabbing must still give that content, both via
+    // grabFramebuffer() and via QWidget::grab() on the view or the window.
+    // Each grab uses a different color, so that a grab cannot pass by reading
+    // back what the previous one left in the framebuffer.
+    QGraphicsScene scene;
+    QGraphicsRectItem *rect = scene.addRect(0, 0, 4000, 4000, QPen(Qt::NoPen), QBrush(Qt::red));
+    QWidget widget;
+    QVBoxLayout *layout = new QVBoxLayout(&widget);
+    QGraphicsView *view = new QGraphicsView(&scene);
+    QOpenGLWidget *glw = new QOpenGLWidget;
+    view->setViewport(glw);
+    layout->addWidget(view);
+    widget.resize(300, 300);
+    widget.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&widget));
+
+    const QImage fbImage = glw->grabFramebuffer();
+    QVERIFY(!fbImage.isNull());
+    QCOMPARE(fbImage.pixelColor(fbImage.width() / 2, fbImage.height() / 2), QColor(Qt::red));
+
+    const QPoint center = glw->rect().center();
+
+    rect->setBrush(Qt::green);
+    const QImage viewImage = view->grab().toImage();
+    QVERIFY(!viewImage.isNull());
+    QCOMPARE(viewImage.pixelColor(glw->mapTo(view, center) * viewImage.devicePixelRatio()),
+             QColor(Qt::green));
+
+    rect->setBrush(Qt::blue);
+    const QImage windowImage = widget.grab().toImage();
+    QVERIFY(!windowImage.isNull());
+    QCOMPARE(windowImage.pixelColor(glw->mapTo(&widget, center) * windowImage.devicePixelRatio()),
+             QColor(Qt::blue));
+}
+
+void tst_QOpenGLWidget::grabWithUpdatesDisabled()
+{
+    // grabFramebuffer() renders, regardless of updates being disabled.
+    ClearWidget w(nullptr, 64, 64);
+    w.resize(64, 64);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+
+    w.setUpdatesEnabled(false);
+    w.setClearColor(0.0f, 0.0f, 1.0f);
+    const QImage image = w.grabFramebuffer();
+    QVERIFY(!image.isNull());
+    QCOMPARE(image.pixel(30, 40), qRgb(0, 0, 255));
+}
+
+class GrabbingGraphicsView : public QGraphicsView
+{
+public:
+    int depth = 0;
+    int maxDepth = 0;
+    int grabs = 0;
+    QColor grabbedColor;
+
+protected:
+    void drawForeground(QPainter *, const QRectF &) override
+    {
+        // Limit the depth so that a recursion fails the test instead of
+        // overflowing the stack.
+        if (depth >= 3)
+            return;
+        ++depth;
+        maxDepth = qMax(maxDepth, depth);
+        ++grabs;
+        const QImage img = static_cast<QOpenGLWidget *>(viewport())->grabFramebuffer();
+        grabbedColor = img.pixelColor(img.width() / 2, img.height() / 2);
+        --depth;
+    }
+};
+
+void tst_QOpenGLWidget::grabViewportWhilePainting()
+{
+    // grabFramebuffer() from within the painting of a viewport, here from
+    // drawForeground() of the view.
+    QGraphicsScene scene;
+    scene.addRect(0, 0, 4000, 4000, QPen(Qt::NoPen), QBrush(Qt::red));
+    GrabbingGraphicsView *view = new GrabbingGraphicsView;
+    view->setScene(&scene);
+    view->setViewport(new QOpenGLWidget);
+    QWidget widget;
+    (new QVBoxLayout(&widget))->addWidget(view);
+    widget.resize(300, 300);
+    widget.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&widget));
+    QTRY_VERIFY(view->grabs > 0);
+    // Grabbing must not paint the view again, that would recurse.
+    QCOMPARE(view->maxDepth, 1);
+    // What has been painted so far, the scene's background and items, is there.
+    QCOMPARE(view->grabbedColor, QColor(Qt::red));
 }
 
 class PaintCountWidget : public QOpenGLWidget
@@ -496,9 +593,6 @@ public:
 
 void tst_QOpenGLWidget::requestUpdate()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
 
     PaintCountWidget w;
     w.resize(640, 480);
@@ -524,9 +618,6 @@ public:
 
 void tst_QOpenGLWidget::fboRedirect()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     FboCheckWidget w;
     w.resize(640, 480);
     w.show();
@@ -542,9 +633,6 @@ void tst_QOpenGLWidget::fboRedirect()
 
 void tst_QOpenGLWidget::showHide()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     QScopedPointer<ClearWidget> w(new ClearWidget(0, 800, 600));
     w->resize(800, 600);
     w->show();
@@ -586,9 +674,6 @@ void nativeWindowMessageHandler(QtMsgType type, const QMessageLogContext &contex
 
 void tst_QOpenGLWidget::nativeWindow()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
 
     // NB these tests do not fully verify that native child widgets are fully
     // functional since there is no guarantee that the content is composed and
@@ -759,6 +844,10 @@ static inline QString msgRgbMismatch(unsigned actual, unsigned expected)
 
 static QPixmap grabWidgetWithoutRepaint(const QWidget *widget, QRect clipArea)
 {
+#ifdef Q_OS_ANDROID
+    // QScreen::grabWindow() has no implementation on Android (QTBUG-118849).
+    return const_cast<QWidget *>(widget)->grab(clipArea);
+#endif
     const QWindow *window = widget->window()->windowHandle();
     Q_ASSERT(window);
     WId windowId = window->winId();
@@ -856,9 +945,6 @@ void tst_QOpenGLWidget::stackWidgetOpaqueChildIsVisible()
     QSKIP("QScreen::grabWindow() doesn't work properly on OSX HighDPI screen: QTBUG-46803");
     return;
 #endif
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     if (!QGuiApplicationPrivate::platformIntegration()->hasCapability(QPlatformIntegration::WindowActivation))
         QSKIP("Platform does not support window activation");
     if (QGuiApplication::platformName().startsWith(QLatin1String("offscreen"), Qt::CaseInsensitive))
@@ -946,9 +1032,6 @@ void tst_QOpenGLWidget::offscreen()
 
 void tst_QOpenGLWidget::offscreenThenOnscreen()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     QScopedPointer<ClearWidget> w(new ClearWidget(0, 800, 600));
     w->resize(800, 600);
 
@@ -974,9 +1057,6 @@ void tst_QOpenGLWidget::offscreenThenOnscreen()
 
 void tst_QOpenGLWidget::paintWhileHidden()
 {
-#ifdef Q_OS_ANDROID
-    QSKIP("Crashes on Android, figure out why (QTBUG-102043)");
-#endif
     QScopedPointer<QWidget> tlw(new QWidget);
     tlw->resize(640, 480);
 

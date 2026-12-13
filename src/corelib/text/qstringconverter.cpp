@@ -2277,6 +2277,13 @@ const QStringConverter::Interface QStringConverter::encodingInterfaces[QStringCo
     { "UTF-32", fromUtf32, fromUtf32Len, toUtf32, toUtf32Len },
     { "UTF-32LE", fromUtf32LE, fromUtf32Len, toUtf32LE, toUtf32Len },
     { "UTF-32BE", fromUtf32BE, fromUtf32Len, toUtf32BE, toUtf32Len },
+#else
+    { "UTF-16", nullptr, nullptr, nullptr, nullptr },
+    { "UTF-16LE", nullptr, nullptr, nullptr, nullptr },
+    { "UTF-16BE", nullptr, nullptr, nullptr, nullptr },
+    { "UTF-32", nullptr, nullptr, nullptr, nullptr },
+    { "UTF-32LE", nullptr, nullptr, nullptr, nullptr },
+    { "UTF-32BE", nullptr, nullptr, nullptr, nullptr },
 #endif
     { "ISO-8859-1", QLatin1::convertToUnicode, fromLatin1Len, QLatin1::convertFromUnicode, toLatin1Len },
     { "Locale", fromLocal8Bit, fromUtf8Len, toLocal8Bit, toUtf8Len }
@@ -2427,7 +2434,8 @@ struct QStringConverterICU : QStringConverter
     template<qsizetype X>
     static qsizetype fromLen(qsizetype inLength)
     {
-        return X * inLength * sizeof(UChar);
+        // Must match fromUtf16(); stateful codecs may emit output for empty input
+        return UCNV_GET_MAX_BYTES_FOR_STRING(inLength, X);
     }
 
     static qsizetype toLen(qsizetype inLength)
@@ -2685,18 +2693,25 @@ std::optional<QStringConverter::Encoding> QStringConverter::encodingForName(QAny
 }
 
 #ifndef QT_BOOTSTRAPPED
-namespace QtPrivate {
+enum class ConversionDirection { Decoding, Encoding };
+
 // Note: Check isValid() on the QStringConverter before calling this with its
 // state!
+template <ConversionDirection Direction>
 static int partiallyParsedDataCount(QStringConverter::State *state)
 {
-#if QT_CONFIG(icu)
+#if defined(QT_USE_ICU_CODECS)
     if (state->flags & QStringConverter::Flag::UsesIcu) {
         UConverter *converter = static_cast<UConverter *>(state->d[0]);
         if (!converter)
             return 0;
+        QT_COM_THREAD_INIT
         UErrorCode err = U_ZERO_ERROR;
-        auto leftOver = ucnv_fromUCountPending(converter, &err);
+        int32_t leftOver;
+        if constexpr (Direction == ConversionDirection::Decoding)
+            leftOver = ucnv_toUCountPending(converter, &err);
+        else
+            leftOver = ucnv_fromUCountPending(converter, &err);
         // If there is an error, leftOver is -1, so no need for an additional
         // check.
         return std::max(leftOver, 0);
@@ -2704,7 +2719,6 @@ static int partiallyParsedDataCount(QStringConverter::State *state)
 #endif
     return q26::saturating_cast<int>(state->remainingChars);
 }
-} // namespace QtPrivate
 
 /*!
    Returns the encoding for the content of \a data if it can be determined.
@@ -2755,7 +2769,7 @@ QStringConverter::encodingForData(QByteArrayView data, char16_t expectedFirstCha
     return std::nullopt;
 }
 
-static QByteArray parseHtmlMetaForEncoding(QByteArrayView data)
+QByteArray qParseHtmlMetaForEncoding(QByteArrayView data)
 {
     static constexpr auto metaSearcher = qMakeStaticByteArrayMatcher("meta ");
     static constexpr auto charsetSearcher = qMakeStaticByteArrayMatcher("charset=");
@@ -2807,7 +2821,7 @@ std::optional<QStringConverter::Encoding> QStringConverter::encodingForHtml(QByt
         // trust the initial BOM
         return encoding;
 
-    QByteArray encodingTag = parseHtmlMetaForEncoding(data);
+    const QByteArray encodingTag = qParseHtmlMetaForEncoding(data);
     if (!encodingTag.isEmpty())
         return encodingForName(encodingTag);
 
@@ -2953,8 +2967,36 @@ auto QStringDecoder::finalize(char16_t *out, qsizetype maxlen) -> FinalizeResult
 {
     int count = 0;
     if (isValid())
-        count = QtPrivate::partiallyParsedDataCount(&state);
+        count = partiallyParsedDataCount<ConversionDirection::Decoding>(&state);
     using Error = FinalizeResult::Error;
+
+#if defined(QT_USE_ICU_CODECS)
+    // Stateful ICU codecs (e.g. ISCII) may hold back input until flushed
+    if (out && isValid() && (state.flags & QStringConverter::Flag::UsesIcu) && state.d[0]) {
+        auto *icu_conv = static_cast<UConverter *>(state.d[0]);
+        UErrorCode err = U_ZERO_ERROR;
+
+        // If the QStringConverter was moved, the state that we used as a context is stale now.
+        UConverterToUCallback action;
+        const void *context;
+        ucnv_getToUCallBack(icu_conv, &action, &context);
+        if (context != &state)
+            ucnv_setToUCallBack(icu_conv, action, &state, nullptr, nullptr, &err);
+
+        const char *dummyInput = "";
+        auto *target = reinterpret_cast<UChar *>(out);
+        const UChar *targetLimit = target + maxlen;
+        ucnv_toUnicode(icu_conv, &target, targetLimit, &dummyInput, dummyInput, nullptr, true,
+                       &err);
+        out = reinterpret_cast<char16_t *>(target);
+        const qint16 invalidChars = q26::saturating_cast<qint16>(state.invalidChars);
+        if (err == U_BUFFER_OVERFLOW_ERROR)
+            return {out, invalidChars, Error::NotEnoughSpace};
+        resetState();
+        return {out, invalidChars, invalidChars ? Error::InvalidCharacters : Error::NoError};
+    }
+#endif
+
     const qint16 invalidChars = q26::saturating_cast<qint16>(state.invalidChars + count);
     if (count == 0 || !out) {
         resetState();
@@ -3009,7 +3051,7 @@ auto QStringEncoder::finalize(char *out, qsizetype maxlen) -> QStringEncoder::Fi
 {
     qsizetype count = 0;
     if (isValid())
-        count = QtPrivate::partiallyParsedDataCount(&state);
+        count = partiallyParsedDataCount<ConversionDirection::Encoding>(&state);
     // For ICU we may be using a stateful codec that need to restore or finalize
     // some state, otherwise we have nothing to do with count == 0
     using Error = FinalizeResult::Error;
@@ -3023,6 +3065,7 @@ auto QStringEncoder::finalize(char *out, qsizetype maxlen) -> QStringEncoder::Fi
     if ((false)) {
 #if defined(QT_USE_ICU_CODECS)
     } else if (usesIcu) {
+        QT_COM_THREAD_INIT
         Q_ASSERT(out);
         auto *icu_conv = static_cast<UConverter *>(state.d[0]);
         Q_ASSERT(icu_conv); // bool usesIcu checks that the pointer is non-null
@@ -3088,7 +3131,7 @@ QStringDecoder QStringDecoder::decoderForHtml(QByteArrayView data)
         // trust the initial BOM
         return QStringDecoder(encoding.value());
 
-    QByteArray encodingTag = parseHtmlMetaForEncoding(data);
+    const QByteArray encodingTag = qParseHtmlMetaForEncoding(data);
     if (!encodingTag.isEmpty())
         return QStringDecoder(encodingTag);
 

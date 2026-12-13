@@ -7,9 +7,11 @@
 #if QT_CONFIG(xmlstream)
 
 #include "qxmlutils_p.h"
+
 #include <qdebug.h>
 #include <qfile.h>
 #include <stdio.h>
+#include <QtCore/qspan.h>
 #include <qstringconverter.h>
 #include <qstack.h>
 #include <qbuffer.h>
@@ -103,6 +105,16 @@ WRAP(contains, char)
 WRAP(contains, QLatin1StringView)
 WRAP(endsWith, char)
 WRAP(indexOf, QLatin1StringView)
+
+// ### begin move someplace central and complete
+template <auto V> struct Value { static constexpr auto value = V; };
+template <typename T> struct EncodingForHelper;
+template <> struct EncodingForHelper<QStringView> : Value<QStringDecoder::Utf16> {};
+template <> struct EncodingForHelper<QLatin1StringView> : Value<QStringDecoder::Latin1> {};
+template <bool B> struct EncodingForHelper<QBasicUtf8StringView<B>> : Value<QStringDecoder::Utf8> {};
+template <typename T>
+constexpr auto encodingFor = EncodingForHelper<T>::value;
+// ### end move someplace central
 
 } // unnamed namespace
 
@@ -525,18 +537,32 @@ QXmlStreamReader::QXmlStreamReader(QIODevice *device)
 void QXmlStreamReaderPrivate::appendDataWithEncoding(const QByteArray &data,
                                                      QStringDecoder::Encoding enc)
 {
-    if (data.isEmpty())
+    if (tryAppendViewWithEncoding(data, enc))
         return;
+    dataInfo.emplace_back(data, enc);
+}
+
+bool QXmlStreamReaderPrivate::tryAppendViewWithEncoding(QByteArrayView data, QStringDecoder::Encoding enc)
+{
+    if (data.isEmpty())
+        return true;
     // Joining the buffers might be useful for a stateful decoder, or when
     // e == System, meaning that we have to try to guess the decoder
     if (!dataInfo.empty()) {
-        auto &last = dataInfo.last();
+        auto &last = dataInfo.back();
         if (last.encoding == enc) {
             last.buffer.append(data);
-            return;
+            return true;
         }
     }
-    dataInfo.emplace_back(data, enc);
+    return false;
+}
+
+void QXmlStreamReaderPrivate::appendViewWithEncoding(QByteArrayView data, QStringDecoder::Encoding enc)
+{
+    if (tryAppendViewWithEncoding(data, enc))
+        return;
+    dataInfo.emplace_back(data.toByteArray(), enc);
 }
 
 /*!
@@ -651,15 +677,7 @@ void QXmlStreamReader::addData(QAnyStringView data)
     if (d->device)
         return warn_addData_with_device();
     data.visit([d](auto data) {
-        if constexpr (std::is_same_v<decltype(data), QStringView>) {
-            d->appendDataWithEncoding(QByteArray(reinterpret_cast<const char *>(data.utf16()),
-                                                 data.size() * 2),
-                                      QStringDecoder::Utf16);
-        } else if constexpr (std::is_same_v<decltype(data), QLatin1StringView>) {
-            d->appendDataWithEncoding(QByteArray(data.data(), data.size()), QStringDecoder::Latin1);
-        } else {
-            d->appendDataWithEncoding(QByteArray(data.data(), data.size()), QStringDecoder::Utf8);
-        }
+        d->appendViewWithEncoding(as_bytes(QSpan(data)), encodingFor<decltype(data)>);
     });
 }
 
@@ -1029,6 +1047,11 @@ QXmlStreamReaderPrivate::QXmlStreamReaderPrivate(QXmlStreamReader *q)
     reallocateStack();
     entityResolver = nullptr;
     init();
+}
+
+void QXmlStreamReaderPrivate::init()
+{
+    entityHash.clear();
 #define ADD_PREDEFINED(n, v) \
     do { \
         Entity e = Entity::createLiteral(n##_L1, v##_L1); \
@@ -1040,10 +1063,8 @@ QXmlStreamReaderPrivate::QXmlStreamReaderPrivate(QXmlStreamReader *q)
     ADD_PREDEFINED("apos", "'");
     ADD_PREDEFINED("quot", "\"");
 #undef ADD_PREDEFINED
-}
-
-void QXmlStreamReaderPrivate::init()
-{
+    parameterEntityHash.clear();
+    dtdAttributes.clear();
     scanDtd = false;
     lastAttributeIsCData = false;
     token = -1;
@@ -1059,6 +1080,15 @@ void QXmlStreamReaderPrivate::init()
     state_stack[tos] = 0;
     putStack.clear();
     putStack.reserve(32);
+    dtdName.clear();
+    dtdPublicId.clear();
+    dtdSystemId.clear();
+    entityDeclarations.clear();
+    entityDeclarations.reserve(16);
+    publicEntityDeclarations.clear();
+    notationDeclarations.clear();
+    notationDeclarations.reserve(16);
+    publicNotationDeclarations.clear();
     textBuffer.clear();
     textBuffer.reserve(256);
     tagStack.clear();
@@ -1071,6 +1101,9 @@ void QXmlStreamReaderPrivate::init()
     decoder = QStringDecoder();
     attributeStack.clear();
     attributeStack.reserve(16);
+    entityReferenceStack.clear();
+    entityReferenceStack.reserve(16);
+    entityLength = 0;
     entityParser.reset();
     hasCheckedStartDocument = false;
     normalizeLiterals = false;
@@ -2280,7 +2313,7 @@ QStringView QXmlStreamReader::text() const
 QXmlStreamNotationDeclarations QXmlStreamReader::notationDeclarations() const
 {
     Q_D(const QXmlStreamReader);
-    if (d->notationDeclarations.size())
+    if (!d->scanDtd && !d->notationDeclarations.isEmpty())
         const_cast<QXmlStreamReaderPrivate *>(d)->resolveDtd();
     return d->publicNotationDeclarations;
 }
@@ -2295,7 +2328,7 @@ QXmlStreamNotationDeclarations QXmlStreamReader::notationDeclarations() const
 QXmlStreamEntityDeclarations QXmlStreamReader::entityDeclarations() const
 {
     Q_D(const QXmlStreamReader);
-    if (d->entityDeclarations.size())
+    if (!d->scanDtd && !d->entityDeclarations.isEmpty())
         const_cast<QXmlStreamReaderPrivate *>(d)->resolveDtd();
     return d->publicEntityDeclarations;
 }
@@ -3803,7 +3836,7 @@ QXmlStreamWriter::Error QXmlStreamWriter::error() const
     If an error has occurred, returns its associated error message.
 
     The error message is either set internally by QXmlStreamWriter or provided
-    by the user via raiseError(). If no error has occured, this function returns
+    by the user via raiseError(). If no error has occurred, this function returns
     a null string.
 
     \since 6.10

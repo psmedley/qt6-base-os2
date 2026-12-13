@@ -28,12 +28,8 @@ QNetworkReplyFileImplPrivate::QNetworkReplyFileImplPrivate()
 QNetworkReplyFileImpl::~QNetworkReplyFileImpl()
 {
     QNetworkReplyFileImplPrivate *d = (QNetworkReplyFileImplPrivate*) d_func();
-    if (d->realFile) {
-        if (d->realFile->thread() == QThread::currentThread())
-            delete d->realFile;
-        else
-            QMetaObject::invokeMethod(d->realFile, "deleteLater", Qt::QueuedConnection);
-    }
+    if (d->realFile)
+        QObjectPrivate::deleteInOwnThread(d->realFile);
 }
 
 QNetworkReplyFileImpl::QNetworkReplyFileImpl(QNetworkAccessManager *manager, const QNetworkRequest &req, const QNetworkAccessManager::Operation op)
@@ -56,7 +52,7 @@ QNetworkReplyFileImpl::QNetworkReplyFileImpl(QNetworkAccessManager *manager, con
     // do not allow UNC paths on Unix
     if (!url.host().isEmpty()) {
         // we handle only local files
-        QString msg = QCoreApplication::translate("QNetworkAccessFileBackend", "Request for opening non-local file %1").arg(url.toString());
+        QString msg = QCoreApplication::translate("QNetworkAccessFileBackend", "Request for opening non-local file %1").arg(url.toDisplayString());
         setError(QNetworkReply::ProtocolInvalidOperationError, msg);
         setFinished(true); // We're finished, will emit finished() after ctor is done.
         QMetaObject::invokeMethod(this, "errorOccurred", Qt::QueuedConnection,
@@ -102,7 +98,7 @@ QNetworkReplyFileImpl::QNetworkReplyFileImpl(QNetworkAccessManager *manager, con
 
         QFileInfo fi(fileName);
         if (fi.isDir()) {
-            QString msg = QCoreApplication::translate("QNetworkAccessFileBackend", "Cannot open %1: Path is a directory").arg(url.toString());
+            QString msg = QCoreApplication::translate("QNetworkAccessFileBackend", "Cannot open %1: Path is a directory").arg(url.toDisplayString());
             setError(QNetworkReply::ContentOperationNotPermittedError, msg);
             QMetaObject::invokeMethod(this, "errorOccurred", Qt::QueuedConnection,
                 Q_ARG(QNetworkReply::NetworkError, QNetworkReply::ContentOperationNotPermittedError));

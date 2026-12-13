@@ -5,7 +5,7 @@
 #include "private/qdatetimeparser_p.h"
 
 #include "qdatastream.h"
-#include "qdatetime.h"
+#include "private/qdatetime_p.h"
 #include "qdebug.h"
 #include "qlocale.h"
 #include "private/qlocale_p.h"
@@ -704,7 +704,18 @@ int QDateTimeParser::sectionMaxSize(Section s, int count) const
     case YearSection2Digits:
         return 2;
     case TimeZoneSection:
-        // Arbitrarily many tokens (each up to 14 bytes) joined with / separators:
+        switch (count) { // See findTimeZone()'s documentation.
+        case 1: // any recognized format
+            break;
+        case 2: // simple offset format, no colons [sign]HHmm
+            return 5;
+        case 3: // simple offset format, with colons [sign]HH:mm
+            return 6;
+        case 4: // only a zone name
+            break;
+        }
+        // IANA ID is arbitrarily many tokens (each up to 14 bytes) joined with
+        // '/' separators. Other forms of name are unconstrained.
         return std::numeric_limits<int>::max();
 
     case CalendarPopupSection:
@@ -1023,7 +1034,9 @@ static QDate actualDate(QDateTimeParser::Sections known, QCalendar calendar, int
     // Assuming year > 0 ...
     if (year % 100 != year2digits) {
         if (known & QDateTimeParser::YearSection2Digits) {
-            // Over-ride year, even if specified:
+            // Year and its last two digits disagree: prefer the two-digit
+            // reading. Not the final answer: scanString() flags the conflict
+            // and adopts this only when the two-digit section is being edited.
             year = yearInCenturyFrom(year2digits, baseYear);
             known &= ~QDateTimeParser::YearSection;
         } else {
@@ -1557,11 +1570,6 @@ QDateTimeParser::parse(const QString &input, int position,
 
     if (scan.value.isValid() && scan.state != Invalid) {
         if (context != FromString && scan.value < minimum) {
-            const QLatin1Char space(' ');
-            if (scan.value >= minimum)
-                qWarning("QDateTimeParser::parse Internal error 3 (%ls %ls)",
-                         qUtf16Printable(scan.value.toString()), qUtf16Printable(minimum.toString()));
-
             bool done = false;
             scan.state = Invalid;
             const int sectionNodesCount = sectionNodes.size();
@@ -1570,8 +1578,22 @@ QDateTimeParser::parse(const QString &input, int position,
                 QString t = sectionText(m_text, i, sn.pos).toLower();
                 if ((t.size() < sectionMaxSize(i)
                      && ((fieldInfo(i) & (FixedWidth|Numeric)) != Numeric))
-                    || t.contains(space)) {
+                    || t.contains(u' ')) {
                     switch (sn.type) {
+                    case TimeZoneSection:
+                        // Don't even try to find a zone that might match if we
+                        // amended the text. It may well exist but it'd be
+                        // insanely expensive to check.
+                        break;
+                    case DayOfWeekSectionShort:
+                    case DayOfWeekSectionLong:
+                        // Non-numeric field, no point trying to fix up by
+                        // adding digits. (Could do something similar to
+                        // MonthSection, for count >= 3, but we've got by
+                        // without it thus far.)
+                        scan.state = Invalid;
+                        done = true;
+                        break;
                     case AmPmSection:
                         switch (findAmPm(t, i)) {
                         case AM:
@@ -1613,6 +1635,8 @@ QDateTimeParser::parse(const QString &input, int position,
                         }
                         Q_FALLTHROUGH();
                     default: {
+                        // Numeric field: could we fix up by inserting zeros
+                        // somewhere in it ? If so, Intermediate, else Invalid.
                         int toMin;
                         int toMax;
 
@@ -1990,9 +2014,15 @@ QDateTimeParser::AmPmFinder QDateTimeParser::findAmPm(QString &str, int sectionI
 
     if (str.startsWith(ampm[amindex], Qt::CaseInsensitive)) {
         str = ampm[amindex];
+        // str might've changed its length
+        if (used)
+            *used = str.size();
         return AM;
     } else if (str.startsWith(ampm[pmindex], Qt::CaseInsensitive)) {
         str = ampm[pmindex];
+        // str might've changed its length
+        if (used)
+            *used = str.size();
         return PM;
     } else if (context == FromString || (str.count(space) == 0 && str.size() >= size)) {
         return Neither;
@@ -2046,20 +2076,34 @@ QDateTimeParser::AmPmFinder QDateTimeParser::findAmPm(QString &str, int sectionI
 
 int QDateTimeParser::SectionNode::maxChange() const
 {
+    using namespace QtPrivate::DateTimeConstants;
     switch (type) {
         // Time. unit is msec
-    case MSecSection: return 999;
-    case SecondSection: return 59 * 1000;
-    case MinuteSection: return 59 * 60 * 1000;
-    case Hour24Section: case Hour12Section: return 59 * 60 * 60 * 1000;
+    case MSecSection: return MSECS_PER_SEC - 1;
+    case SecondSection: return (SECS_PER_MIN - 1) * MSECS_PER_SEC;
+    case MinuteSection: return (MINS_PER_HOUR - 1) * MSECS_PER_MIN;
+    case Hour24Section: return 23 * MSECS_PER_HOUR;
+    case Hour12Section: return 11 * MSECS_PER_HOUR;
+    case TimeZoneSection:
+        return (QTimeZone::MaxUtcOffsetSecs - QTimeZone::MinUtcOffsetSecs - 1) * MSECS_PER_SEC;
 
-        // Date. unit is day
+        // Date. unit is day (assuming Gregorian calendar):
+        // 1 to 7 (or n month-start to n-1 of next week, month-end to n+1 of previous week):
     case DayOfWeekSectionShort:
-    case DayOfWeekSectionLong: return 7;
+    case DayOfWeekSectionLong: return 6;
+        // 1st to 31st:
     case DaySection: return 30;
-    case MonthSection: return 365 - 31;
-    case YearSection: return 9999 * 365;
-    case YearSection2Digits: return 100 * 365;
+        // n-th of Jan to n-th of Dec in a leap year:
+    case MonthSection: return 366 - 31;
+        // Years range from -9999 to +9999 with no 0 in the middle:
+    case YearSection: return 19997 * 365 + 50 * 97 - 1;
+        /* (-10001 and 10000 are leap years; the 200 centuries minus two years
+           of the supported range thus only get 49 multiple-of-four centuries in
+           the 50 Gregorian cycles they overlap.)
+        */
+        // Change within a century:
+    case YearSection2Digits: return 100 * 365 + 24;
+        // (... albeit day of week and month plus month could make it jump by more.)
     default:
         qWarning("QDateTimeParser::maxChange() Internal error (%ls)",
                  qUtf16Printable(name()));

@@ -2419,11 +2419,14 @@ void tst_QDateTime::springForward()
         if (zone.offsetFromUtc(QDateTime(QDate(1981, 12, 31), QTime(16, 0), UTC)) != 8 * 3600)
             QEXPECT_FAIL(rowId, "QTBUG-145768: zone data lacks the 1981 transition", Abort);
 # elif defined(USING_WIN_TZ)
+        Q_UNUSED(zone);
         QEXPECT_FAIL(rowId, "QTBUG-145768: system historical zone data is limited", Abort);
 # elif defined(INADEQUATE_TZ_DATA) && Q_PROCESSOR_WORDSIZE < 8
         // It seems CI has better data on 64-bit Android than on 32-bit.
+        Q_UNUSED(zone);
         QEXPECT_FAIL(rowId, "QTBUG-145768: system historical zone data is limited", Abort);
 # else
+        Q_UNUSED(zone);
         Q_UNUSED(rowId);
 # endif // Support for 2022g IANA DB's knowledge of a 1981 transition.
     };
@@ -3220,8 +3223,17 @@ void tst_QDateTime::fromStringStringFormat_data()
     QTest::newRow("secs-conflict") << u"1020"_s << u"sss"_s << 1900 << greg << QDateTime();
     QTest::newRow("secs-split-conflict")
             << u"10hello20"_s << u"ss'hello'ss"_s << 1900 << greg << QDateTime();
-    QTest::newRow("nomatch-quote-twice") << u"10"_s << u"''"_s << 1900 << greg << QDateTime();
-    QTest::newRow("nomatch-quote") << u"10"_s << u"'"_s << 1900 << greg << QDateTime();
+    // When a quote is doubled it stands for a single quote (not an empty
+    // literal) and must be matched.
+    QTest::newRow("nomatch-dd-quotes") << u"10"_s << u"dd''"_s << 1900 << greg << QDateTime();
+    // Empty format is matched by empty string, simply regurgitating defaults:
+    QTest::newRow("empty-matches-empty")
+        << u""_s << u""_s << 2000 << greg << QDate(2000, 1, 1).startOfDay();
+    // Unmatched quote in format is malformed:
+    QTest::newRow("empty-lone-quote") // Regression test against invalid format "matching" empty:
+        << u""_s << u"dd yyyy MM'HH zzz.ss mm"_s << 1900 << greg << QDateTime();
+    // So, even if "matched", does not parse:
+    QTest::newRow("dd-lone-quote") << u"10'"_s << u"dd'"_s << 1900 << greg << QDateTime();
     QTest::newRow("nomatch-am-pm") << u"foo"_s << u"ap"_s << 1900 << greg << QDateTime();
     // Day non-conflict should not hide earlier year conflict (1963-03-01 was a
     // Friday; asking for Thursday moves this, without conflict, to the 7th):
@@ -3508,6 +3520,20 @@ void tst_QDateTime::fromStringStringFormat_data()
         << 2000 << greg << QDateTime(QDate(2001, 9, 15), QTime(9, 33, 1),
                                      QTimeZone::fromSecondsAheadOfUtc(18000));
 
+    // Bounds testing:
+    using Bound = std::numeric_limits<qint64>;
+    const auto earliest = QDateTime::fromMSecsSinceEpoch(Bound::min(), UTC);
+    const auto latest = QDateTime::fromMSecsSinceEpoch(Bound::max(), UTC);
+    Q_ASSERT(earliest.isValid());
+    Q_ASSERT(latest.isValid());
+    // Supported Gregorian range:
+    QTest::newRow("yyyy/MM/dd HH:mm:ss.zzz/Gregorian/min")
+            << u"-292275056/05/16 16:47:04.192 UTC"_s << u"yyyy/MM/dd HH:mm:ss.zzz t"_s
+            << 2000 << greg << earliest;
+    QTest::newRow("yyyy/MM/dd HH:mm:ss.zzz/Gregorian/max")
+            << u"+292278994/08/17 07:12:55.807 UTC"_s << u"yyyy/MM/dd HH:mm:ss.zzz t"_s
+            << 2000 << greg << latest;
+
     // Found to fail in some benchmarks, when first added:
     QTest::newRow("H:m:s.zz ddd d-MMM-yyyy/Gregorian")
             << u"7:1:4.78 Sun 1-Sep-2024"_s << u"H:m:s.zz ddd d-MMM-yyyy"_s
@@ -3526,6 +3552,14 @@ void tst_QDateTime::fromStringStringFormat_data()
             << 2000 << greg << QDateTime(QDate(2024, 9, 1), QTime(7, 1, 4, 780));
 #if QT_CONFIG(islamiccivilcalendar)
     const QCalendar islam(Sys::IslamicCivil);
+    // Supported range:
+    QTest::newRow("yyyy/MM/dd HH:mm:ss.zzz/IslamicCivil/min")
+            << u"-301245882/02/02 16:47:04.192 UTC"_s << u"yyyy/MM/dd HH:mm:ss.zzz t"_s
+            << 2000 << islam << earliest;
+    QTest::newRow("yyyy/MM/dd HH:mm:ss.zzz/IslamicCivil/max")
+            << u"+301248660/07/11 07:12:55.807 UTC"_s << u"yyyy/MM/dd HH:mm:ss.zzz t"_s
+            << 2000 << islam << latest;
+    // From benchmarks, as above:
     QTest::newRow("H:m:s.zz ddd d-MMM-yyyy/IslamicCivil")
             << u"7:1:4.78 Wed 1-Ram.-2024"_s << u"H:m:s.zz ddd d-MMM-yyyy"_s
             << 2000 << islam << QDateTime(QDate(2024, 9, 1, islam), QTime(7, 1, 4, 780));
@@ -3552,6 +3586,14 @@ void tst_QDateTime::fromStringStringFormat_data()
 #endif
 #if QT_CONFIG(jalalicalendar)
     const QCalendar farsi(Sys::Jalali);
+    // Supported range:
+    QTest::newRow("yyyy/MM/dd HH:mm:ss.zzz/Jalali/min")
+            << u"-292275919/12/12 16:47:04.192 UTC"_s << u"yyyy/MM/dd HH:mm:ss.zzz t"_s
+            << 2000 << farsi << earliest;
+    QTest::newRow("yyyy/MM/dd HH:mm:ss.zzz/Jalali/max")
+            << u"+292278614/08/09 07:12:55.807 UTC"_s << u"yyyy/MM/dd HH:mm:ss.zzz t"_s
+            << 2000 << farsi << latest;
+    // From benchmarks, as above:
     QTest::newRow("H:m:s.zz ddd d-MMM-yyyy/Jalali")
             << u"7:1:4.78 Sat 1-Aza-2024"_s << u"H:m:s.zz ddd d-MMM-yyyy"_s
             << 2000 << farsi << QDateTime(QDate(2024, 9, 1, farsi), QTime(7, 1, 4, 780));

@@ -145,9 +145,10 @@ static QLinearGradient qt_fusion_gradient(const QRect &rect, const QBrush &baseC
     return gradient;
 }
 
-static void qt_fusion_draw_arrow(Qt::ArrowType type, QPainter *painter, const QStyleOption *option, const QRect &rect, const QColor &color)
+static void qt_fusion_draw_arrow(QStyle::PrimitiveElement type, QPainter *painter,
+                                 const QStyleOption *option, const QRect &rect, QColor color)
 {
-    if (rect.isEmpty())
+    if (rect.width() <= 1 || rect.height() <= 1)
         return;
 
     const qreal dpi = QStyleHelper::dpi(option);
@@ -158,38 +159,48 @@ static void qt_fusion_draw_arrow(Qt::ArrowType type, QPainter *painter, const QS
     const int rectMax = qMin(rect.height(), rect.width());
     const int size = qMin(arrowMax, rectMax);
 
-    const QString pixmapName = "fusion-arrow"_L1
-                               % HexString<uint>(type)
-                               % HexString<uint>(color.rgba());
-    QCachedPainter cp(painter, pixmapName, option, rect.size(), rect);
-    if (cp.needsPainting()) {
-        QRectF arrowRect(0, 0, size, arrowHeight * size / arrowWidth);
-        if (type == Qt::LeftArrow || type == Qt::RightArrow)
-            arrowRect = arrowRect.transposed();
-        arrowRect.moveTo((rect.width() - arrowRect.width()) / 2.0,
-                         (rect.height() - arrowRect.height()) / 2.0);
+    QRectF arrowRect(0, 0, size, arrowHeight * size / arrowWidth);
+    if (type == QStyle::PE_IndicatorArrowRight || type == QStyle::PE_IndicatorArrowLeft)
+        arrowRect = arrowRect.transposed();
+    arrowRect.moveTo((rect.width() - arrowRect.width()) / 2.0,
+                     (rect.height() - arrowRect.height()) / 2.0);
 
-        std::array<QPointF, 3> triangle;
-        switch (type) {
-        case Qt::DownArrow:
-            triangle = {arrowRect.topLeft(), arrowRect.topRight(), QPointF(arrowRect.center().x(), arrowRect.bottom())};
-            break;
-        case Qt::RightArrow:
-            triangle = {arrowRect.topLeft(), arrowRect.bottomLeft(), QPointF(arrowRect.right(), arrowRect.center().y())};
-            break;
-        case Qt::LeftArrow:
-            triangle = {arrowRect.topRight(), arrowRect.bottomRight(), QPointF(arrowRect.left(), arrowRect.center().y())};
-            break;
-        default:
-            triangle = {arrowRect.bottomLeft(), arrowRect.bottomRight(), QPointF(arrowRect.center().x(), arrowRect.top())};
-            break;
-        }
-
-        cp->setPen(Qt::NoPen);
-        cp->setBrush(color);
-        cp->setRenderHint(QPainter::Antialiasing);
-        cp->drawPolygon(triangle.data(), int(triangle.size()));
+    std::array<QPointF, 3> triangle;
+    switch (type) {
+    case QStyle::PE_IndicatorArrowDown:
+        triangle = { arrowRect.topLeft(), arrowRect.topRight(),
+                     QPointF(arrowRect.center().x(), arrowRect.bottom()) };
+        break;
+    case QStyle::PE_IndicatorArrowRight:
+        triangle = { arrowRect.topLeft(), arrowRect.bottomLeft(),
+                     QPointF(arrowRect.right(), arrowRect.center().y()) };
+        break;
+    case QStyle::PE_IndicatorArrowLeft:
+        triangle = { arrowRect.topRight(), arrowRect.bottomRight(),
+                     QPointF(arrowRect.left(), arrowRect.center().y()) };
+        break;
+    case QStyle::PE_IndicatorArrowUp:
+        triangle = { arrowRect.bottomLeft(), arrowRect.bottomRight(),
+                     QPointF(arrowRect.center().x(), arrowRect.top()) };
+        break;
+    default:
+        Q_UNREACHABLE();
+        return;
     }
+
+    QPainterStateGuard psg(painter);
+    painter->translate(rect.topLeft());
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(color);
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->drawPolygon(triangle.data(), int(triangle.size()));
+}
+
+static inline void qt_fusion_draw_arrow(Qt::ArrowType type, QPainter *painter,
+                                        const QStyleOption *option, const QRect &rect, QColor color)
+{
+    return qt_fusion_draw_arrow(QCommonStylePrivate::arrowToPrimitiveElement(type), painter, option,
+                                rect, color);
 }
 
 static void qt_fusion_draw_mdibutton(QPainter *painter, const QStyleOptionTitleBar *option, const QRect &tmp, bool hover, bool sunken)
@@ -397,25 +408,9 @@ void QFusionStyle::drawPrimitive(PrimitiveElement elem,
     case PE_IndicatorArrowRight:
     case PE_IndicatorArrowLeft:
     {
-        if (option->rect.width() <= 1 || option->rect.height() <= 1)
-            break;
         QColor arrowColor = option->palette.windowText().color();
         arrowColor.setAlpha(160);
-        Qt::ArrowType arrow = Qt::UpArrow;
-        switch (elem) {
-        case PE_IndicatorArrowDown:
-            arrow = Qt::DownArrow;
-            break;
-        case PE_IndicatorArrowRight:
-            arrow = Qt::RightArrow;
-            break;
-        case PE_IndicatorArrowLeft:
-            arrow = Qt::LeftArrow;
-            break;
-        default:
-            break;
-        }
-        qt_fusion_draw_arrow(arrow, painter, option, option->rect, arrowColor);
+        qt_fusion_draw_arrow(elem, painter, option, option->rect, arrowColor);
         break;
     }
     case PE_IndicatorItemViewItemCheck: {
@@ -573,17 +568,19 @@ void QFusionStyle::drawPrimitive(PrimitiveElement elem,
             painter->translate(0.5, 0.5);
             const QRect rect = option->rect.adjusted(0, 0, -1, -1);
 
-            QColor pressedColor = mergedColors(option->palette.base().color(), option->palette.windowText().color(), 85);
-            painter->setBrush(Qt::NoBrush);
-
-            const auto state = option->state;
-            // Gradient fill
-            QLinearGradient gradient(rect.topLeft(), rect.bottomLeft());
-            gradient.setColorAt(0, (state & State_Sunken) ? pressedColor : option->palette.base().color().darker(115));
-            gradient.setColorAt(0.15, (state & State_Sunken) ? pressedColor : option->palette.base().color());
-            gradient.setColorAt(1, (state & State_Sunken) ? pressedColor : option->palette.base().color());
-
-            painter->setBrush((state & State_Sunken) ? QBrush(pressedColor) : gradient);
+            if (option->state & State_Sunken) {
+                const QColor pressedColor = mergedColors(option->palette.base().color(),
+                                                         option->palette.windowText().color(), 85);
+                painter->setBrush(pressedColor);
+            } else {
+                // Gradient fill
+                const QColor baseColor = option->palette.base().color();
+                QLinearGradient gradient(rect.topLeft(), rect.bottomLeft());
+                gradient.setColorAt(0, baseColor.darker(115));
+                gradient.setColorAt(0.15, baseColor);
+                gradient.setColorAt(1, baseColor);
+                painter->setBrush(gradient);
+            }
 
             if (option->state & State_HasFocus && option->state & State_KeyboardFocusChange)
                 painter->setPen(highlightedOutline);
@@ -596,7 +593,7 @@ void QFusionStyle::drawPrimitive(PrimitiveElement elem,
             const qreal checkMarkPadding = 1 + rect.width() * 0.13; // at least one pixel padding
 
             if (checkbox->state & State_NoChange) {
-                gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft());
+                QLinearGradient gradient(rect.topLeft(), rect.bottomLeft());
                 checkMarkColor.setAlpha(80);
                 gradient.setColorAt(0, checkMarkColor);
                 checkMarkColor.setAlpha(140);
@@ -611,8 +608,8 @@ void QFusionStyle::drawPrimitive(PrimitiveElement elem,
                 qreal penWidth = QStyleHelper::dpiScaled(1.5, dpi);
                 penWidth = qMax<qreal>(penWidth, 0.13 * rect.height());
                 penWidth = qMin<qreal>(penWidth, 0.20 * rect.height());
-                QPen checkPen = QPen(checkMarkColor, penWidth);
                 checkMarkColor.setAlpha(210);
+                const QPen checkPen = QPen(checkMarkColor, penWidth);
                 painter->translate(dpiScaled(-0.8, dpi), dpiScaled(0.5, dpi));
                 painter->setPen(checkPen);
                 painter->setBrush(Qt::NoBrush);
@@ -1694,20 +1691,19 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
     const QColor outline = d->outline(option->palette);
     switch (control) {
     case CC_GroupBox:
-        painter->save();
         if (const QStyleOptionGroupBox *groupBox = qstyleoption_cast<const QStyleOptionGroupBox *>(option)) {
             // Draw frame
             QRect textRect = proxy()->subControlRect(CC_GroupBox, option, SC_GroupBoxLabel, widget);
             QRect checkBoxRect = proxy()->subControlRect(CC_GroupBox, option, SC_GroupBoxCheckBox, widget);
 
             if (groupBox->subControls & QStyle::SC_GroupBoxFrame) {
+                QPainterStateGuard psg(painter);
                 QStyleOptionFrame frame;
                 frame.QStyleOption::operator=(*groupBox);
                 frame.features = groupBox->features;
                 frame.lineWidth = groupBox->lineWidth;
                 frame.midLineWidth = groupBox->midLineWidth;
                 frame.rect = proxy()->subControlRect(CC_GroupBox, option, SC_GroupBoxFrame, widget);
-                painter->save();
                 QRegion region(groupBox->rect);
                 if (!groupBox->text.isEmpty()) {
                     bool ltr = groupBox->direction == Qt::LeftToRight;
@@ -1729,7 +1725,6 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
                 } else {
                     proxy()->drawPrimitive(PE_FrameGroupBox, &frame, painter, widget);
                 }
-                painter->restore();
             }
 
             // Draw title
@@ -1759,7 +1754,6 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
                 proxy()->drawPrimitive(PE_IndicatorCheckBox, &box, painter, widget);
             }
         }
-        painter->restore();
         break;
 #if QT_CONFIG(spinbox)
     case CC_SpinBox:
@@ -1885,18 +1879,24 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
 
                 } else if (spinBox->buttonSymbols == QAbstractSpinBox::UpDownArrows){
                     // arrows
-                    qt_fusion_draw_arrow(Qt::UpArrow, cp.painter(), option, upRect.adjusted(0, 0, 0, 1),
-                                         (spinBox->stepEnabled & QAbstractSpinBox::StepUpEnabled) ? arrowColor : disabledColor);
-                    qt_fusion_draw_arrow(Qt::DownArrow, cp.painter(), option, downRect,
-                                         (spinBox->stepEnabled & QAbstractSpinBox::StepDownEnabled) ? arrowColor : disabledColor);
+                    qt_fusion_draw_arrow(QStyle::PE_IndicatorArrowUp, cp.painter(), option,
+                                         upRect.adjusted(0, 0, 0, 1),
+                                         (spinBox->stepEnabled & QAbstractSpinBox::StepUpEnabled)
+                                                 ? arrowColor
+                                                 : disabledColor);
+                    qt_fusion_draw_arrow(QStyle::PE_IndicatorArrowDown, cp.painter(), option,
+                                         downRect,
+                                         (spinBox->stepEnabled & QAbstractSpinBox::StepDownEnabled)
+                                                 ? arrowColor
+                                                 : disabledColor);
                 }
             }
         }
         break;
 #endif // QT_CONFIG(spinbox)
     case CC_TitleBar:
-        painter->save();
         if (const QStyleOptionTitleBar *titleBar = qstyleoption_cast<const QStyleOptionTitleBar *>(option)) {
+            QPainterStateGuard psg(painter);
             constexpr auto buttonMargins = QMargins(5, 5, 5, 5);
             const bool active = (titleBar->titleBarState & State_Active);
             const QRect &fullRect = titleBar->rect;
@@ -2075,7 +2075,8 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
                 const auto buttonRect = proxy()->subControlRect(CC_TitleBar, titleBar, sc, widget);
                 if (buttonRect.isValid()) {
                     qt_fusion_draw_mdibutton(painter, titleBar, buttonRect, isHover(sc), isSunken(sc));
-                    qt_fusion_draw_arrow(Qt::UpArrow, painter, option, buttonRect.adjusted(5, 7, -5, -7), buttonPaintingsColor);
+                    qt_fusion_draw_arrow(QStyle::PE_IndicatorArrowUp, painter, option,
+                                         buttonRect.adjusted(5, 7, -5, -7), buttonPaintingsColor);
                 }
             }
 
@@ -2085,7 +2086,8 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
                 const auto buttonRect = proxy()->subControlRect(CC_TitleBar, titleBar, sc, widget);
                 if (buttonRect.isValid()) {
                     qt_fusion_draw_mdibutton(painter, titleBar, buttonRect, isHover(sc), isSunken(sc));
-                    qt_fusion_draw_arrow(Qt::DownArrow, painter, option, buttonRect.adjusted(5, 7, -5, -7), buttonPaintingsColor);
+                    qt_fusion_draw_arrow(QStyle::PE_IndicatorArrowDown, painter, option,
+                                         buttonRect.adjusted(5, 7, -5, -7), buttonPaintingsColor);
                 }
             }
 
@@ -2099,14 +2101,11 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
                         QPixmap pm = proxy()->standardIcon(SP_TitleBarMenuButton, &tool, widget)
                                         .pixmap(QSize(16, 16), QStyleHelper::getDpr(painter));
                         tool.rect = iconRect;
-                        painter->save();
                         proxy()->drawItemPixmap(painter, iconRect, Qt::AlignCenter, pm);
-                        painter->restore();
                     }
                 }
             }
         }
-        painter->restore();
         break;
 #if QT_CONFIG(slider)
     case CC_ScrollBar:
@@ -2242,8 +2241,8 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
         break;
 #endif // QT_CONFIG(slider)
     case CC_ComboBox:
-        painter->save();
         if (const QStyleOptionComboBox *comboBox = qstyleoption_cast<const QStyleOptionComboBox *>(option)) {
+            QPainterStateGuard psg(painter);
             bool hasFocus = option->state & State_HasFocus && option->state & State_KeyboardFocusChange;
             bool sunken = comboBox->state & State_On; // play dead, if combobox has no items
             bool isEnabled = (comboBox->state & State_Enabled);
@@ -2328,11 +2327,11 @@ void QFusionStyle::drawComplexControl(ComplexControl control, const QStyleOption
                     // Draw the up/down arrow
                     QColor arrowColor = option->palette.buttonText().color();
                     arrowColor.setAlpha(160);
-                    qt_fusion_draw_arrow(Qt::DownArrow, cp.painter(), option, downArrowRect, arrowColor);
+                    qt_fusion_draw_arrow(QStyle::PE_IndicatorArrowDown, cp.painter(), option,
+                                         downArrowRect, arrowColor);
                 }
             }
         }
-        painter->restore();
         break;
 #if QT_CONFIG(slider)
     case CC_Slider:

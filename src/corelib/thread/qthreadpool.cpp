@@ -19,6 +19,15 @@ QT_BEGIN_NAMESPACE
 
 using namespace Qt::StringLiterals;
 
+namespace {
+struct QThreadGlobalPool
+{
+    QPointer<QThreadPool> theInstance;
+};
+QBasicMutex theMutex;
+}
+Q_GLOBAL_STATIC(QThreadGlobalPool, globalPool)
+
 /*
     QThread wrapper, provides synchronization against a ThreadPool
 */
@@ -38,7 +47,7 @@ public:
 /*
     QThreadPool private class.
 */
-
+using QueuePage = QThreadPoolPrivate::QueuePage;
 
 /*!
     \internal
@@ -143,6 +152,21 @@ void QThreadPoolThread::registerThreadInactive()
 */
 QThreadPoolPrivate:: QThreadPoolPrivate()
 { }
+
+void QThreadPoolPrivate::destroyGlobalThreadPool()
+{
+    if (!globalPool.exists())
+        return;
+
+    QThreadPool *globalThreadPool = []{
+        const QMutexLocker locker(&theMutex);
+        QThreadPool *p = globalPool->theInstance.get();
+        globalPool->theInstance = nullptr;
+        return p;
+    }();
+    if (globalThreadPool)
+        delete globalThreadPool;
+}
 
 bool QThreadPoolPrivate::tryStart(QRunnable *task)
 {
@@ -467,11 +491,12 @@ QThreadPool::~QThreadPool()
 */
 QThreadPool *QThreadPool::globalInstance()
 {
-    Q_CONSTINIT static QPointer<QThreadPool> theInstance;
-    Q_CONSTINIT static QBasicMutex theMutex;
+    if (!globalPool.exists() && QCoreApplication::closingDown())
+        return nullptr;     // don't create
 
+    QPointer<QThreadPool> &theInstance = globalPool->theInstance;
     const QMutexLocker locker(&theMutex);
-    if (theInstance.isNull() && !QCoreApplication::closingDown())
+    if (!theInstance)
         theInstance = new QThreadPool();
     return theInstance;
 }

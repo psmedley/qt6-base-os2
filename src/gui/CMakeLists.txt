@@ -13,6 +13,8 @@ if (QT_FEATURE_gui)
         set(_default_platform "windows")
     elseif(ANDROID)
         set(_default_platform "android")
+    elseif(OHOS)
+        set(_default_platform "ohos")
     elseif(MACOS)
         set(_default_platform "cocoa")
     elseif(UIKIT)
@@ -65,6 +67,7 @@ qt_internal_add_module(Gui
     QMAKE_MODULE_CONFIG "${qmake_module_config}"
     SOURCES
         compat/removed_api.cpp
+        image/qa8image.cpp image/qa8image_p.h
         image/qabstractfileiconengine.cpp image/qabstractfileiconengine_p.h
         image/qabstractfileiconprovider.cpp image/qabstractfileiconprovider.h image/qabstractfileiconprovider_p.h
         image/qbitmap.cpp image/qbitmap.h
@@ -148,7 +151,7 @@ qt_internal_add_module(Gui
         kernel/qsurfaceformat.cpp kernel/qsurfaceformat.h
         kernel/qtestsupport_gui.cpp kernel/qtestsupport_gui.h
         kernel/qtguiglobal.h kernel/qtguiglobal_p.h
-        kernel/qwindow.cpp kernel/qwindow.h kernel/qwindow_p.h
+        kernel/qwindow.cpp kernel/qwindow.h kernel/qwindow_p.h kernel/qwindow_platform.h
         kernel/qwindowdefs.h
         kernel/qwindowsysteminterface.cpp kernel/qwindowsysteminterface.h kernel/qwindowsysteminterface_p.h
         math3d/qgenericmatrix.cpp math3d/qgenericmatrix.h
@@ -916,7 +919,7 @@ qt_internal_extend_target(Gui CONDITION MINGW AND WIN32
 # Only enable the Pixman draw-helpers on platforms that support the GAS syntax of their asm files
 # Note: These helpers are only used for 16-bit surfaces, so excluding them does not generally
 # exclude neon-drawhelpers on these platforms.
-if(UNIX AND NOT ANDROID AND NOT INTEGRITY AND NOT (TEST_architecture_arch STREQUAL "arm64") AND NOT UIKIT AND NOT QT_IS_MACOS_UNIVERSAL)
+if(QT_FEATURE_neon AND UNIX AND NOT ANDROID AND NOT INTEGRITY AND NOT (TEST_architecture_arch STREQUAL "arm64") AND NOT UIKIT AND NOT QT_IS_MACOS_UNIVERSAL)
     qt_internal_extend_target(Gui
         DEFINES
             ENABLE_PIXMAN_DRAWHELPERS

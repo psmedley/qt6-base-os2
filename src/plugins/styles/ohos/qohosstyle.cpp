@@ -5,9 +5,9 @@
 #include <QtGui/qicon.h>
 #include <QtGui/qpainter.h>
 #include <QtGui/qpainterpath.h>
+#include <QtWidgets/qabstractscrollarea.h>
 #include <QtWidgets/qcheckbox.h>
 #include <QtWidgets/qcombobox.h>
-#include <QtWidgets/qgroupbox.h>
 #include <QtWidgets/qlineedit.h>
 #include <QtWidgets/qlistview.h>
 #include <QtWidgets/qmdisubwindow.h>
@@ -68,7 +68,6 @@ constexpr int itemViewSeparatorHeight = 5;
 constexpr int focusFrameWidth = 2;
 constexpr int focusFrameCornerRadius = 16;
 
-constexpr int headerMargin = 16;
 constexpr int headerDefaultSectionSizeVertical = 48;
 
 constexpr double lineEditCornerRadius = 32.0;
@@ -134,7 +133,6 @@ constexpr int tabBarTabUnderLineWidth = 2;
 constexpr int groupBoxBottomPadding = 8;
 constexpr int groupBoxFrameCornerRadius = 8;
 constexpr int groupBoxHorizontalPadding = 12;
-constexpr int groupBoxTitleTextFontSize = 20;
 constexpr int groupBoxTitleToContentSpacing = 8;
 constexpr int groupBoxTopPadding = 24;
 
@@ -151,7 +149,7 @@ constexpr double ohos_id_alpha_content_tertiary = 0.4;
 QColor makeInactiveOrDisabledFromColor(const QColor &color)
 {
     auto disabledColor = color;
-    disabledColor.setAlphaF(ohos_id_alpha_disabled);
+    disabledColor.setAlphaF(qBound(0.0, color.alphaF() * ohos_id_alpha_disabled, 1.0));
 
     return disabledColor;
 }
@@ -209,6 +207,17 @@ QRect adjusted(const QRect &rect, int growth)
     return rect.adjusted(-growth, -growth, growth, growth);
 }
 
+QFont getGroupBoxTitleFont(const QWidget *widget)
+{
+    const bool widgetHasItsOwnFont = widget != nullptr && widget->testAttribute(Qt::WA_SetFont);
+    if (widgetHasItsOwnFont)
+        return widget->font();
+
+    const auto *themeFont =
+        QGuiApplicationPrivate::platformTheme()->font(QPlatformTheme::GroupBoxTitleFont);
+    return themeFont != nullptr ? *themeFont : QFont();
+}
+
 QColor getSunkenOrHoverColor(bool isSunken, const QPalette &palette)
 {
     return isSunken
@@ -253,7 +262,7 @@ void drawRect(QPainter &painter, const QPen &pen, const QBrush &brush, const QRe
 }
 
 void drawRoundedRect(
-    QPainter &painter, const QPen &pen, const QBrush &brush, const QRect &rect, qreal xRadius, qreal yRadius)
+    QPainter &painter, const QPen &pen, const QBrush &brush, const QRectF &rect, qreal xRadius, qreal yRadius)
 {
     paintOnStackTop(painter, [&](QPainter &painter) {
         painter.setRenderHints(QPainter::Antialiasing);
@@ -264,7 +273,7 @@ void drawRoundedRect(
 }
 
 QPainterPath roundedPathInRect(
-    const QRect &rect, qreal topLeftCornerRadius, qreal topRightCornerRadius, qreal bottomLeftCornerRadius,
+    const QRectF &rect, qreal topLeftCornerRadius, qreal topRightCornerRadius, qreal bottomLeftCornerRadius,
     qreal bottomRightCornerRadius)
 {
     QPainterPath path;
@@ -306,7 +315,7 @@ void drawPath(QPainter &painter, const QPen &pen, const QBrush &brush, const QPa
 }
 
 void drawRoundedRect(
-    QPainter &painter, const QPen &pen, const QBrush brush, const QRect &rect, qreal topLeftCornerRadius,
+    QPainter &painter, const QPen &pen, const QBrush brush, const QRectF &rect, qreal topLeftCornerRadius,
     qreal topRightCornerRadius, qreal bottomLeftCornerRadius, qreal bottomRightCornerRadius)
 {
     drawPath(
@@ -322,6 +331,47 @@ void drawPolyline(
         p.setPen(pen);
         p.setBrush(brush);
         p.drawPolyline(polygonPoints.data(), polygonPoints.size());
+    });
+}
+
+enum class ArrowDirection { Up, Down, Left, Right };
+
+void drawArrow(
+    QPainter &painter, const QRectF &boundingRect, qreal arrowSize, ArrowDirection direction,
+    const QColor &color)
+{
+    const auto arrowWidth = 2;
+    const auto arrowCenter = boundingRect.center();
+    auto arrowRect = QRectF(0, 0, arrowSize, arrowSize * 0.5);
+    arrowRect.moveCenter(arrowCenter);
+    arrowRect.adjust(arrowWidth * 0.5, arrowWidth * 0.5, -arrowWidth * 0.5, -arrowWidth * 0.5);
+
+    const std::vector<QPointF> polygonPoints = {
+        QPointF(arrowRect.x(), arrowRect.y()),
+        QPointF(arrowRect.x() + arrowRect.width() * 0.5, arrowRect.y() + arrowRect.height()),
+        QPointF(arrowRect.x() + arrowRect.width(), arrowRect.y())
+    };
+
+    paintOnStackTop(painter, [&](auto &p) {
+        p.translate(arrowCenter);
+        switch (direction) {
+        case ArrowDirection::Down:
+            break;
+        case ArrowDirection::Up:
+            p.rotate(180);
+            break;
+        case ArrowDirection::Left:
+            p.rotate(90);
+            break;
+        case ArrowDirection::Right:
+            p.rotate(-90);
+            break;
+        }
+        p.translate(-arrowCenter);
+
+        drawPolyline(
+            p, QPen(color, arrowWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin), Qt::NoBrush,
+            polygonPoints);
     });
 }
 
@@ -345,7 +395,7 @@ void drawCheckBoxOrRadioButtonIndicator(QPainter &painter, const QStyleOption &o
     QRect indicatorRect(0, 0, checkBoxOrRadioButtonIndicatorSize, checkBoxOrRadioButtonIndicatorSize);
     indicatorRect.moveCenter(option.rect.center());
 
-    auto activeColor = option.palette.color(QPalette::Active, QPalette::Button);
+    auto activeColor = option.palette.color(QPalette::Active, QPalette::Highlight);
     if (isOn) {
         if (isCheckBox) {
             drawEllipse(painter, Qt::NoPen, activeColor, indicatorRect);
@@ -360,10 +410,39 @@ void drawCheckBoxOrRadioButtonIndicator(QPainter &painter, const QStyleOption &o
                 adjusted(indicatorRect, -radioButtonIndicatorStrokeWidth / 2));
         }
     } else {
+        const auto outlineColor = option.palette.color(QPalette::Inactive, QPalette::Button);
+        const auto backgroundBrush = option.palette.brush(QPalette::Inactive, QPalette::Base);
+        const auto discRect = adjusted(indicatorRect, -checkBoxOrRadioButtonIndicatorStrokeWidth);
+
         drawEllipse(
-            painter, QPen(option.palette.color(QPalette::Inactive, QPalette::Button),
-            checkBoxOrRadioButtonIndicatorStrokeWidth), option.palette.color(QPalette::Inactive, QPalette::Base),
-            adjusted(indicatorRect, -checkBoxOrRadioButtonIndicatorStrokeWidth));
+            painter, QPen(outlineColor, checkBoxOrRadioButtonIndicatorStrokeWidth), backgroundBrush,
+            discRect);
+
+        if (const auto *themePalette = QGuiApplicationPrivate::platformTheme()->palette(
+                isCheckBox
+                    ? QPlatformTheme::Palette::CheckBoxPalette
+                    : QPlatformTheme::Palette::RadioButtonPalette)) {
+            const auto overlayOutlineColor = themePalette->color(QPalette::Inactive, QPalette::Button);
+            const auto overlayBackgroundBrush = themePalette->brush(QPalette::Inactive, QPalette::Base);
+
+            const bool shouldPresentOverlayForOverriddenOutlineColor =
+                outlineColor != overlayOutlineColor;
+            const bool shouldPresentOverlayForOverriddenBackgroundBrush =
+                backgroundBrush != overlayBackgroundBrush;
+
+            if (shouldPresentOverlayForOverriddenOutlineColor
+                || shouldPresentOverlayForOverriddenBackgroundBrush) {
+                drawEllipse(
+                    painter,
+                    shouldPresentOverlayForOverriddenOutlineColor
+                        ? QPen(overlayOutlineColor, checkBoxOrRadioButtonIndicatorStrokeWidth)
+                        : QPen(Qt::NoPen),
+                    shouldPresentOverlayForOverriddenBackgroundBrush
+                        ? overlayBackgroundBrush
+                        : QBrush(Qt::NoBrush),
+                    discRect);
+            }
+        }
     }
 
     painter.restore();
@@ -373,7 +452,28 @@ void drawLineEditBackground(QPainter &painter, const QStyleOption &option)
 {
     auto radius = std::min(
         std::min(option.rect.size().width(), option.rect.size().height()) * 0.5, lineEditCornerRadius);
-    drawRoundedRect(painter, Qt::NoPen, option.palette.brush(QPalette::Base), option.rect, radius, radius);
+
+    const auto colorGroup = option.palette.currentColorGroup();
+    const auto baseBrush = option.palette.brush(colorGroup, QPalette::Base);
+
+    drawRoundedRect(painter, Qt::NoPen, baseBrush, option.rect, radius, radius);
+
+    if (const auto *ohosThemePalette = QGuiApplicationPrivate::platformTheme()->palette(
+        QPlatformTheme::Palette::TextLineEditPalette)) {
+        const auto overlayBaseBrush = ohosThemePalette->brush(colorGroup, QPalette::Base);
+        const bool shouldPresentOverlayForOverriddenBaseBrush = baseBrush != overlayBaseBrush;
+        if (shouldPresentOverlayForOverriddenBaseBrush)
+            drawRoundedRect(painter, Qt::NoPen, overlayBaseBrush, option.rect, radius, radius);
+    }
+}
+
+QColor getPushButtonOverlayFill(bool isPressed, const QStyleOptionButton &option)
+{
+    const auto role = isPressed ? QPalette::Dark : QPalette::Light;
+    if (const auto *themePalette =
+            QGuiApplicationPrivate::platformTheme()->palette(QPlatformTheme::Palette::ButtonPalette))
+        return themePalette->color(QPalette::Active, role);
+    return option.palette.color(QPalette::Active, role);
 }
 
 QBrush getPushButtonBackgroundBrush(const QStyleOptionButton &option)
@@ -387,17 +487,39 @@ QBrush getPushButtonBackgroundBrush(const QStyleOptionButton &option)
         ? option.palette.color(QPalette::Active, QPalette::AlternateBase)
         : makeInactiveOrDisabledFromColor(option.palette.color(QPalette::Active, QPalette::AlternateBase));
 
-    return isOn
-        ? isDefaultButton || isAutoDefaultButton
+    if (isOn)
+        return isDefaultButton || isAutoDefaultButton
             ? defaultButtonBackgroundColor
-            : option.palette.color(QPalette::Active, QPalette::Dark)
-        : isDefaultButton
-            ? defaultButtonBackgroundColor
-            : option.palette.brush(
-                isEnabled
-                    ? QPalette::Active
-                    : QPalette::Inactive,
-                QPalette::Button);
+            : getPushButtonOverlayFill(true, option);
+
+    if (isDefaultButton)
+        return defaultButtonBackgroundColor;
+
+    return option.palette.brush(
+        isEnabled ? QPalette::Active : QPalette::Inactive, QPalette::Button);
+}
+
+std::optional<QBrush> getPushButtonFillOverlayBrush(const QStyleOptionButton &option)
+{
+    const auto isDefaultButton = option.features.testFlag(QStyleOptionButton::DefaultButton);
+    const auto isOn = option.state.testFlag(QStyle::State_On);
+    if (isDefaultButton || isOn)
+        return std::nullopt;
+
+    const auto colorGroup = option.state.testFlag(QStyle::State_Enabled)
+        ? QPalette::Active
+        : QPalette::Inactive;
+    if (option.palette.isBrushSet(colorGroup, QPalette::Button))
+        return std::nullopt;
+
+    if (const auto *themePalette =
+            QGuiApplicationPrivate::platformTheme()->palette(QPlatformTheme::Palette::ButtonPalette)) {
+        const auto themeBrush = themePalette->brush(colorGroup, QPalette::Button);
+        if (option.palette.brush(colorGroup, QPalette::Button) != themeBrush)
+            return themeBrush;
+    }
+
+    return std::nullopt;
 }
 
 QColor getPushButtonTextColor(const QStyleOptionButton &option)
@@ -405,12 +527,10 @@ QColor getPushButtonTextColor(const QStyleOptionButton &option)
     const auto isEnabled = option.state.testFlag(QStyle::State_Enabled);
     const auto isDefaultButton = option.features.testFlag(QStyleOptionButton::DefaultButton);
     const auto isOn = option.state.testFlag(QStyle::State_On);
-    const QPalette *themePalette =
-        QGuiApplicationPrivate::platformTheme()->palette(QPlatformTheme::Palette::ButtonPalette);
 
     return isDefaultButton || isOn
-        ? themePalette->color(QPalette::Active, QPalette::BrightText)
-        : themePalette->color(
+        ? option.palette.color(QPalette::Active, QPalette::BrightText)
+        : option.palette.color(
             isEnabled
                 ? QPalette::Active
                 : QPalette::Disabled,
@@ -432,8 +552,14 @@ void drawPushButtonBackground(QPainter &painter, const QStyleOptionButton &optio
         painter.setBrush(getPushButtonBackgroundBrush(option));
         painter.drawRoundedRect(rect, pushButtonCornerRadius, pushButtonCornerRadius);
 
+        const auto fillOverlayBrush = getPushButtonFillOverlayBrush(option);
+        if (fillOverlayBrush) {
+            painter.setBrush(*fillOverlayBrush);
+            painter.drawRoundedRect(rect, pushButtonCornerRadius, pushButtonCornerRadius);
+        }
+
         if (isMouseOver || isSunken) {
-            painter.setBrush(getSunkenOrHoverColor(isSunken, option.palette));
+            painter.setBrush(getPushButtonOverlayFill(isSunken, option));
             painter.drawRoundedRect(rect, pushButtonCornerRadius, pushButtonCornerRadius);
         }
     });
@@ -685,16 +811,29 @@ void drawSpinBoxFrame(
             ? QPen(option.palette.color(QPalette::Active, QPalette::Mid), frameWidth)
             : Qt::NoPen;
 
+    const qreal strokeInset = frameWidth / 2.0;
+    const QRectF strokeRect = QRectF(frameRect)
+        .adjusted(strokeInset, strokeInset, -strokeInset, -strokeInset);
+
     paintOnStackTop(painter, [&](auto &p) {
         p.setOpacity(isEnabled ? 1.0 : ohos_id_alpha_disabled);
         drawRoundedRect(
-            p, pen, option.palette.window(), frameRect, spinBoxFrameRadius, spinBoxFrameRadius);
+            p, pen, option.palette.window(), strokeRect, spinBoxFrameRadius, spinBoxFrameRadius);
     });
 }
 
 void drawSpinBoxButton(QPainter &painter, const QStyleOptionSpinBox &option, int penWidth)
 {
-    auto rect = option.rect;
+    const bool isDownButton = option.subControls == QStyle::SC_SpinBoxDown;
+    const bool mirrored = option.direction == Qt::RightToLeft;
+
+    const qreal strokeInset = penWidth / 2.0;
+    const qreal outerLeftInset = mirrored ? strokeInset : 0.0;
+    const qreal outerRightInset = mirrored ? 0.0 : -strokeInset;
+    const QRectF rect = isDownButton
+        ? QRectF(option.rect).adjusted(outerLeftInset, 0.0, outerRightInset, -strokeInset)
+        : QRectF(option.rect).adjusted(outerLeftInset, strokeInset, outerRightInset, 0.0);
+
     auto isEnabled = option.state.testFlag(QStyle::State_Enabled);
     auto isPressed = option.state.testFlag(QStyle::State_Sunken);
 
@@ -704,31 +843,15 @@ void drawSpinBoxButton(QPainter &painter, const QStyleOptionSpinBox &option, int
     if (isPressed)
         brush = QBrush(option.palette.highlight());
 
-    qreal rectX = rect.x();
-    qreal rectY = rect.y();
-    qreal rectWidth = rect.width();
-    qreal rectHeight = rect.height();
-    qreal cornerRadius = static_cast<qreal>(spinBoxFrameRadius);
-
-    QPainterPath path;
-    path.moveTo(rectX, rectY);
-    path.lineTo(rectX, rectY + rectHeight);
-    if (option.subControls == QStyle::SC_SpinBoxDown) {
-        path.lineTo(rectX + rectWidth - cornerRadius, rectY + rectHeight);
-        path.arcTo(
-            rectX + rectWidth - 2 * cornerRadius, rectY + rectHeight - 2 * cornerRadius,
-            2 * cornerRadius, 2 * cornerRadius, 270, 90);
-        path.lineTo(rectX + rectWidth, rectY);
-    } else {
-        path.lineTo(rectX + rectWidth, rectY + rectHeight);
-        path.lineTo(rectX + rectWidth, rectY + cornerRadius);
-        path.arcTo(rectX + rectWidth - 2 * cornerRadius, rectY, 2 * cornerRadius, 2 * cornerRadius, 0, 90);
-    }
-    path.closeSubpath();
+    const qreal topLeftRadius = (mirrored && !isDownButton) ? spinBoxFrameRadius : 0.0;
+    const qreal topRightRadius = (!mirrored && !isDownButton) ? spinBoxFrameRadius : 0.0;
+    const qreal bottomLeftRadius = (mirrored && isDownButton) ? spinBoxFrameRadius : 0.0;
+    const qreal bottomRightRadius = (!mirrored && isDownButton) ? spinBoxFrameRadius : 0.0;
 
     paintOnStackTop(painter, [&](auto &p) {
         p.setOpacity(isEnabled ? 1.0 : ohos_id_alpha_disabled);
-        drawPath(p, pen, brush, path);
+        drawRoundedRect(
+            p, pen, brush, rect, topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius);
     });
 }
 
@@ -802,9 +925,19 @@ void drawComboBoxFrame(QPainter &painter, const QStyleOptionComboBox &option)
         option.palette.color(QPalette::Active, QPalette::AlternateBase),
         comboBoxFocusFrameWidth);
 
+    const auto buttonBrush = option.palette.brush(QPalette::Button);
     drawRoundedRect(
-        painter, isFocused ? focusedPen : Qt::NoPen, option.palette.brush(QPalette::Window), option.rect,
+        painter, isFocused ? focusedPen : Qt::NoPen, buttonBrush, option.rect,
         comboBoxFrameRadius, comboBoxFrameRadius);
+
+    const auto *ohosThemePalette =
+        QGuiApplicationPrivate::platformTheme()->palette(QPlatformTheme::Palette::ComboBoxPalette);
+    const auto overlayButtonBrush = ohosThemePalette->brush(QPalette::Button);
+
+    bool shouldPresentOverlayForOverriddenButtonBrush = buttonBrush != overlayButtonBrush;
+    if (shouldPresentOverlayForOverriddenButtonBrush)
+        drawRoundedRect(
+            painter, Qt::NoPen, overlayButtonBrush, option.rect, comboBoxFrameRadius, comboBoxFrameRadius);
 
     if (isMouseOver || isOpened) {
         auto pen = isOpened ? focusedPen : Qt::NoPen;
@@ -1030,9 +1163,18 @@ void QOhosStyle::drawPrimitive(
 {
     switch (element) {
     case PE_Frame: {
-        if (widget != nullptr && qobjectIsInstanceOf<QComboBox>(widget->parent()))
-            break;
-        QCommonStyle::drawPrimitive(element, option, painter, widget);
+        if (qobjectIsInstanceOf<QAbstractScrollArea>(widget)) {
+            if (const auto *frameOption = qstyleoption_cast<const QStyleOptionFrame *>(option)) {
+                const int frameWidth = frameOption->lineWidth;
+                drawRect(
+                    *painter, QPen(option->palette.color(QPalette::Active, QPalette::Mid), frameWidth), Qt::NoBrush,
+                    adjusted(frameOption->rect, -frameWidth));
+            } else {
+                QCommonStyle::drawPrimitive(element, option, painter, widget);
+            }
+        } else if (widget && !qobjectIsInstanceOf<QComboBox>(widget->parent())) {
+            QCommonStyle::drawPrimitive(element, option, painter, widget);
+        }
         break;
     }
     case PE_FrameWindow:
@@ -1058,7 +1200,7 @@ void QOhosStyle::drawPrimitive(
                     toolButtonCornerRadius, toolButtonCornerRadius);
             } else if (qobjectIsInstanceOf<QCheckBox>(widget) || qobjectIsInstanceOf<QRadioButton>(widget)) {
                 drawEllipse(
-                    *painter, QPen(option->palette.color(QPalette::Active, QPalette::Button),
+                    *painter, QPen(option->palette.color(QPalette::Active, QPalette::Highlight),
                     checkBoxOrRadioButtonFocusStrokeWidth), Qt::NoBrush, option->rect);
             } else if (qobjectIsInstanceOf<QTabBar>(widget)) {
                 drawRoundedRect(
@@ -1185,7 +1327,7 @@ void QOhosStyle::drawPrimitive(
         const auto frame = qstyleoption_cast<const QStyleOptionFrame *>(option);
         if (frame != nullptr) {
             QPen pen;
-            pen.setColor(frame->palette.alternateBase().color());
+            pen.setColor(option->palette.mid().color());
             pen.setStyle(
                 frame->features.testFlag(QStyleOptionFrame::FrameFeature::Flat)
                 ? Qt::NoPen : Qt::SolidLine);
@@ -1203,8 +1345,10 @@ void QOhosStyle::drawPrimitive(
     case PE_IndicatorArrowRight: {
         QRect availableRect;
         int maxArrowSize = 0;
-        if (qobjectIsInstanceOf<QToolButton>(widget) || qobjectIsInstanceOf<QPushButton>(widget)
-            || qobjectIsInstanceOf<QComboBox>(widget)) {
+        if (qobjectIsInstanceOf<QComboBox>(widget)) {
+            availableRect = option->rect;
+            maxArrowSize = std::min(availableRect.width(), availableRect.height()) * 0.5;
+        } else if (qobjectIsInstanceOf<QToolButton>(widget) || qobjectIsInstanceOf<QPushButton>(widget)) {
             const auto menuButtonIndicatorSize = pixelMetric(PM_MenuButtonIndicator, option, widget);
             availableRect = QRect(
                 widget->size().width() - menuButtonIndicatorSize, 0, menuButtonIndicatorSize, widget->size().height());
@@ -1214,43 +1358,29 @@ void QOhosStyle::drawPrimitive(
             maxArrowSize = std::min(availableRect.width(), availableRect.height());
         }
 
-        const auto arrowWidth = 2;
-        auto arrowRect = QRect(0, 0, maxArrowSize, maxArrowSize * 0.5);
-        arrowRect.moveCenter(availableRect.center());
-        arrowRect = adjusted(arrowRect, -arrowWidth * 0.5);
+        auto direction = ArrowDirection::Down;
+        switch (element) {
+        default:
+        case PE_IndicatorArrowDown:
+            break;
+        case PE_IndicatorArrowUp:
+            direction = ArrowDirection::Up;
+            break;
+        case PE_IndicatorArrowLeft:
+            direction = ArrowDirection::Left;
+            break;
+        case PE_IndicatorArrowRight:
+            direction = ArrowDirection::Right;
+            break;
+        }
 
-        const std::vector<QPointF> polygonPoints = {
-            QPointF(arrowRect.x(), arrowRect.y()),
-            QPointF(arrowRect.x() + arrowRect.width() * 0.5, arrowRect.y() + arrowRect.height()),
-            QPointF(arrowRect.x() + arrowRect.width(), arrowRect.y())
-        };
         const auto isEnabled = option->state.testFlag(QStyle::State_Enabled);
 
         paintOnStackTop(*painter, [&](auto &p) {
-            p.translate(option->rect.center());
-            switch (element) {
-            default:
-            case PE_IndicatorArrowDown:
-                break;
-            case PE_IndicatorArrowUp:
-                p.rotate(180);
-                break;
-            case PE_IndicatorArrowLeft:
-                p.rotate(90);
-                break;
-            case PE_IndicatorArrowRight:
-                p.rotate(-90);
-                break;
-            }
-            p.translate(-option->rect.center());
-
             p.setOpacity(isEnabled ? 1.0 : ohos_id_alpha_disabled);
-            drawPolyline(
-                p,
-                QPen(
-                    option->palette.color(QPalette::Active, QPalette::WindowText),
-                    arrowWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin), Qt::NoBrush,
-                polygonPoints);
+            drawArrow(
+                p, availableRect, maxArrowSize, direction,
+                option->palette.color(QPalette::Active, QPalette::WindowText));
         });
         break;
     }
@@ -1258,6 +1388,20 @@ void QOhosStyle::drawPrimitive(
         if (qobjectIsInstanceOf<QToolButton>(widget))
             break;
         QCommonStyle::drawPrimitive(element, option, painter, widget);
+        break;
+    }
+    case PE_IndicatorHeaderArrow: {
+        const auto headerOption = qstyleoption_cast<const QStyleOptionHeader *>(option);
+        if (headerOption == nullptr || headerOption->sortIndicator == QStyleOptionHeader::None)
+            break;
+
+        const auto direction = headerOption->sortIndicator == QStyleOptionHeader::SortDown
+            ? ArrowDirection::Up
+            : ArrowDirection::Down;
+
+        drawArrow(
+            *painter, option->rect, option->rect.width(), direction,
+            option->palette.color(QPalette::Active, QPalette::ButtonText));
         break;
     }
     case PE_PanelItemViewItem:
@@ -1464,18 +1608,20 @@ void QOhosStyle::drawComplexControl(
         break;
     }
     case CC_GroupBox: {
-        const auto groupBox = qstyleoption_cast<const QStyleOptionGroupBox *>(option);
-        if (groupBox != nullptr) {
-            auto groupBoxCopy = *groupBox;
-            groupBoxCopy.textAlignment |= Qt::AlignVCenter;
+        if (qStyleOptionIs<QStyleOptionGroupBox>(option)) {
+            auto groupBox = *qstyleoption_cast<const QStyleOptionGroupBox *>(option);
+            groupBox.textAlignment |= Qt::AlignVCenter;
 
             const auto colorGroup = option->state.testFlag(QStyle::State_Enabled)
                 ? QPalette::Active
                 : QPalette::Disabled;
-            if (!groupBoxCopy.palette.isBrushSet(colorGroup, QPalette::WindowText))
-                groupBoxCopy.textColor = groupBoxCopy.palette.color(QPalette::Text);
+            if (!groupBox.palette.isBrushSet(colorGroup, QPalette::WindowText))
+                groupBox.textColor = groupBox.palette.color(QPalette::Text);
 
-            QCommonStyle::drawComplexControl(control, &groupBoxCopy, painter, widget);
+            const auto titleFont = getGroupBoxTitleFont(widget);
+            painter->setFont(titleFont);
+
+            QCommonStyle::drawComplexControl(control, &groupBox, painter, widget);
         }
         break;
     }
@@ -1634,33 +1780,36 @@ QRect QOhosStyle::subControlRect(
         }
     case CC_GroupBox:
         if (qStyleOptionIs<QStyleOptionGroupBox>(option)) {
-            auto groupBox = qstyleoption_cast<const QStyleOptionGroupBox *>(option);
+            auto groupBox = *qstyleoption_cast<const QStyleOptionGroupBox *>(option);
+            groupBox.fontMetrics = QFontMetrics(getGroupBoxTitleFont(widget));
+
             auto labelRect =
-                QCommonStyle::subControlRect(control, option, SC_GroupBoxLabel, widget);
-            if (groupBox->text.isEmpty()) {
-                labelRect.moveTop(groupBox->rect.top() + groupBoxTopPadding);
+                QCommonStyle::subControlRect(control, &groupBox, SC_GroupBoxLabel, widget);
+            if (groupBox.text.isEmpty()) {
+                labelRect.moveTop(groupBox.rect.top() + groupBoxTopPadding);
                 labelRect.moveBottom(labelRect.top());
             } else {
-                labelRect.moveTop(groupBox->rect.top() + groupBoxTopPadding + groupBoxTitleTextFontSize / 2);
+                labelRect.moveTop(
+                    groupBox.rect.top() + groupBoxTopPadding + groupBox.fontMetrics.height() / 2);
             }
 
             switch (subControl) {
             case SC_GroupBoxFrame:
-                return QCommonStyle::subControlRect(control, option, subControl, widget);
+                return QCommonStyle::subControlRect(control, &groupBox, subControl, widget);
             case SC_GroupBoxLabel: {
                 return labelRect;
             }
             case SC_GroupBoxCheckBox: {
                 auto checkBoxRect =
-                    QCommonStyle::subControlRect(control, option, subControl, widget);
+                    QCommonStyle::subControlRect(control, &groupBox, subControl, widget);
                 checkBoxRect.moveTop(labelRect.center().y() - checkBoxRect.height() / 2);
                 return checkBoxRect;
             }
             case SC_GroupBoxContents: {
                 auto contentsRect =
-                    QCommonStyle::subControlRect(control, option, SC_GroupBoxContents, widget);
-                contentsRect.setTop(labelRect.bottom() + (groupBox->text.isEmpty() ? 0 : groupBoxTitleToContentSpacing));
-                contentsRect.setBottom(groupBox->rect.bottom() - groupBoxBottomPadding);
+                    QCommonStyle::subControlRect(control, &groupBox, SC_GroupBoxContents, widget);
+                contentsRect.setTop(labelRect.bottom() + (groupBox.text.isEmpty() ? 0 : groupBoxTitleToContentSpacing));
+                contentsRect.setBottom(groupBox.rect.bottom() - groupBoxBottomPadding);
                 contentsRect.adjust(groupBoxHorizontalPadding, 0, -groupBoxHorizontalPadding, 0);
                 return contentsRect;
             }
@@ -1679,14 +1828,15 @@ QRect QOhosStyle::subControlRect(
                 return adjusted(comboBoxStyleOption->rect, -comboBoxFocusFrameWidth);;
             }
             case SC_ComboBoxEditField: {
-                return comboBoxStyleOption->rect.adjusted(
+                const auto editFieldRect = comboBoxStyleOption->rect.adjusted(
                     comboBoxFrameLeftRightPadding, comboBoxVerticalMargin,
                     -arrowSize - comboBoxFrameLeftRightPadding, -comboBoxVerticalMargin);
+                return visualRect(comboBoxStyleOption->direction, comboBoxStyleOption->rect, editFieldRect);
             }
             case SC_ComboBoxArrow: {
                 auto arrowIconRect = comboBoxStyleOption->rect;
                 arrowIconRect.setWidth(arrowSize);
-                arrowIconRect.moveRight(comboBoxStyleOption->rect.right());
+                arrowIconRect.moveRight(comboBoxStyleOption->rect.right() - comboBoxFrameLeftRightPadding);
                 return visualRect(comboBoxStyleOption->direction, comboBoxStyleOption->rect, arrowIconRect);
             }
             default:
@@ -1725,8 +1875,7 @@ QRect QOhosStyle::subElementRect(SubElement element, const QStyleOption *option,
             widget != nullptr && qobjectIsInstanceOf<QAbstractSpinBox>(widget->parent())
                 ? spinBoxEditHorizontalMargin
                 : lineEditHorizontalMargin;
-        return option->rect.adjusted(
-            horizontalMargin, lineEditVerticalMargin, -horizontalMargin, -lineEditVerticalMargin);
+        return option->rect.adjusted(horizontalMargin, 0, -horizontalMargin, 0);
     }
     case SE_CheckBoxFocusRect:
     case SE_RadioButtonFocusRect:
@@ -1815,6 +1964,24 @@ QSize QOhosStyle::sizeFromContents(
         } else {
             return defaultSize;
         }
+    }
+    case CT_GroupBox: {
+        const auto groupBox = qstyleoption_cast<const QStyleOptionGroupBox *>(option);
+        if (groupBox == nullptr)
+            return QCommonStyle::sizeFromContents(contents, option, contentsSize, widget);
+
+        const QFontMetrics titleMetrics(getGroupBoxTitleFont(widget));
+        QSize titleSize(
+            titleMetrics.horizontalAdvance(groupBox->text) + titleMetrics.horizontalAdvance(u' '),
+            titleMetrics.height());
+        if (groupBox->subControls.testFlag(SC_GroupBoxCheckBox)) {
+            titleSize.rwidth() += pixelMetric(PM_IndicatorWidth, option, widget)
+                + pixelMetric(PM_CheckBoxLabelSpacing, option, widget);
+            titleSize.rheight() =
+                std::max(titleSize.height(), pixelMetric(PM_IndicatorHeight, option, widget));
+        }
+
+        return QCommonStyle::sizeFromContents(contents, option, titleSize, widget);
     }
     case CT_LineEdit: {
         int horizontalMargin;
@@ -1911,8 +2078,6 @@ int QOhosStyle::pixelMetric(PixelMetric metric, const QStyleOption *option, cons
         return 2 * tabBarTabRadius + 2 * tabBarTabFrameWidth;
     case PM_TitleBarHeight:
         return titleBarHeight;
-    case PM_HeaderMargin:
-        return headerMargin;
     case PM_HeaderDefaultSectionSizeVertical:
         return headerDefaultSectionSizeVertical;
     case PM_ToolTipLabelFrameWidth:
@@ -1963,11 +2128,6 @@ void QOhosStyle::polish(QWidget *widget)
     } else if (qobjectIsInstanceOf<QScrollBar>(widget)) {
         widget->setAttribute(Qt::WA_NoSystemBackground);
         widget->setAttribute(Qt::WA_OpaquePaintEvent, false);
-    } else if (qobjectIsInstanceOf<QGroupBox>(widget)) {
-        QFont font;
-        font.setPointSize(groupBoxTitleTextFontSize);
-        font.setBold(true);
-        widget->setFont(font);
     } else if (qobjectIsInstanceOf<QListView>(widget)) {
         qobject_cast<QListView *>(widget)->viewport()->setAttribute(Qt::WA_Hover);
     } else if (qobjectIsInstanceOf<QComboBox>(widget)) {

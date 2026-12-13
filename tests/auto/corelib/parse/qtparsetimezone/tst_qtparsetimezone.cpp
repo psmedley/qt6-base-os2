@@ -8,6 +8,7 @@
 #include <QtCore/qlocale.h>
 #include <QtCore/private/qlocale_p.h>
 #include <QtCore/private/qlocaltime_p.h>
+#include <QtCore/qoperatingsystemversion.h>
 #include <QtCore/qstring.h>
 
 using namespace Qt::StringLiterals;
@@ -949,6 +950,9 @@ void tst_QtParseTimeZone::prefix_data()
         << u"UTC+01:00"_s << QLocale::c()
         << Flags{ Flag::Numeric | Flag::Wide }
         << 0 << 9 << QDTP::UnknownDaylightTime << QTimeZone(3600);
+    QTest::addRow("UTC-31/C/none/0") // Treats the 1 as trailing cruft, as 31 > 24.
+        << u"UTC-31"_s << QLocale::c() << Flags{}
+        << 0 << 5 << QDTP::UnknownDaylightTime << QTimeZone(-3 * 3600);
 
     // The only locale (in CLDR v48) that doesn't use a separator:
     const QLocale am_ET(QLocale::Amharic, QLocale::Ethiopia);
@@ -1063,6 +1067,14 @@ void tst_QtParseTimeZone::prefix_data()
                             return QTZ(zone.standardTimeOffset(QDateTime(QDate(2026, 12, 1),
                                                                          QTime(12, 0), zone)));
                     }
+#ifdef Q_OS_DARWIN
+                    // Foundation falls back to the offset currently in effect
+                    // for generic long names. Qt's ICU code asks for the
+                    // standard name instead, as ICU's C API has no generic
+                    // name type, so its fallback uses the standard offset.
+                    if (timeType == QTZ::GenericTime && nameType != QTZ::OffsetName)
+                        return QTZ(noon.offsetFromUtc());
+#endif
                     if (timeType != QTZ::DaylightTime)
                         return QTZ(zone.standardTimeOffset(noon));
                     const QDateTime june(QDate(noon.date().year(), 6, 21), QTime(12, 0), zone);
@@ -1353,9 +1365,12 @@ void tst_QtParseTimeZone::prefix()
             // may use as generic name what others use as standard name.
         } else {
 #ifdef Q_OS_DARWIN
-            QEXPECT_FAIL("Casablanca/ar-Arab-MA/lng/std/any/0",
-                         "Best match to same name is Africa/Bissau DST, inconveniently.",
-                         Abort);
+            if (QOperatingSystemVersion::current()
+                < QOperatingSystemVersion(QOperatingSystemVersion::MacOS, 27)) {
+                QEXPECT_FAIL("Casablanca/ar-Arab-MA/lng/std/any/0",
+                             "Best match to same name is Africa/Bissau DST, inconveniently.",
+                             Abort);
+            }
 #endif
             QCOMPARE(parse.timeType, type);
         }

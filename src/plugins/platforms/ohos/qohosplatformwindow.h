@@ -6,9 +6,11 @@
 
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/qglobal.h>
+#include <QtCore/qharmonyjsobjectref.h>
 #include <QtCore/qobject.h>
 #include <QtCore/qrect.h>
 #include <QtGui/qpa/qplatformwindow_p.h>
+#include <QtGui/qwindow_platform.h>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -24,7 +26,7 @@ class QOhosPlatformScreen;
 class QOhosPlatformBackingStore;
 class QOhosView;
 
-class QOhosPlatformWindow: public QPlatformWindow, public QNativeInterface::Private::QOhosWindow
+class QOhosPlatformWindow: public QPlatformWindow, public QNativeInterface::Private::QOhosWindow, public QNativeInterface::QHarmonyWindow
 {
 public:
     enum class DecorationPreset {
@@ -95,6 +97,8 @@ public:
     bool shouldDisplayAsOhosWindow() const;
     QtOhos::InternalWindowId internalWindowId() const;
     std::optional<double> windowId() const override;
+    QHarmonyJsObjectRef ability() const override;
+    QHarmonyJsObjectRef jsWindow() const override;
 
     virtual QOhosSurface *ownedSurfaceOrNull() const;
     virtual QOhosView *ownedViewOrNull() const;
@@ -108,6 +112,7 @@ public:
     bool floatWindowTagValueOrFalse() const;
     void initialize() override;
     Qt::WindowStates windowStates() const;
+    void resetRefusedMaximizeState();
     void requestActivateWindow() override;
     void handleDpiChange();
     bool shouldShowWindowWithoutActivating() const;
@@ -129,6 +134,7 @@ protected:
     void setExposedFromOhos(bool exposed);
     void setDisplayIdFromOhos(std::optional<QOhosDisplayInfo::JsDisplayId> displayId);
     void setWindowGeometryFromOhos(const QRect &nativeWindowDrawGeometry);
+    QSize lastReportedWindowSize() const;
     void notifyWindowDestroyedFromOhos();
     bool checkWindowAcceptsFocus() const;
     bool checkWindowAcceptsInput() const;
@@ -162,6 +168,7 @@ private:
     QOhosPropertiesStore m_propertiesStore;
     bool m_exposed = false;
     QRect m_lastRequestedWindowFrameGeometry;
+    std::optional<QSize> m_optLastReportedWindowSize;
 };
 
 template<typename T, const QOhosPropertyDescriptor<T> *propertyPtr>

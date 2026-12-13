@@ -2,36 +2,36 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "qohosplatformservices.h"
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/qurl.h>
 #include <QtCore/private/qnapi_p.h>
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/private/qohospathutils_p.h>
 #include <QtCore/qfileinfo.h>
 #include <QtGui/qcolor.h>
-#include <qohosenums.h>
-#include <qohosplugincore.h>
+#include <qohosqpaenums.h>
 
 QT_BEGIN_NAMESPACE
 
-using QOhosWantConstantFlags = QtOhos::enums::ohos::app::ability::wantConstant::Flags;
+using QOhosWantConstantFlags = QtOhosQpa::enums::ohos::app::ability::wantConstant::Flags;
 
 namespace {
 
-void callStartAbility(QNapi::Object baseQAbility, QNapi::Object want, QOhosConsumer<bool> resultConsumer)
+void callStartAbility(QNapi::Object baseQAbility, QNapi::Object want, QOhosTaskPromise<bool> resultPromise)
 {
     qOhosPrintfDebug("Calling startAbility() with Want '%s'", QNapi::toJsonString(want).c_str());
 
+    auto thenCatchPromises = std::move(resultPromise).makeThenCatchBranches(Q_FUNC_INFO);
     baseQAbility.evalToPromiseOrRejectOnThrow("context.startAbility(*)", {want})
-    .withContext(std::move(resultConsumer))
-    .onThenWithContext(
-        [](const QtOhos::CallbackInfo &, auto &resultConsumer) {
+    .onThen(
+        [thenPromise = std::move(thenCatchPromises.first)](const QOhosCallbackInfo &) {
             qOhosPrintfDebug("Got success from startAbility()");
-            resultConsumer(true);
+            thenPromise(true);
         })
-    .onCatchWithContext(
-        [](const QtOhos::CallbackInfo &cbInfo, auto &resultConsumer) {
+    .onCatch(
+        [catchPromise = std::move(thenCatchPromises.second)](const QOhosCallbackInfo &cbInfo) {
             QtOhos::logJsCallbackError(cbInfo, "Got error from startAbility()");
-            resultConsumer(false);
+            catchPromise(false);
         });
 }
 
@@ -48,11 +48,11 @@ QOhosColorPicker::QOhosColorPicker() = default;
 void QOhosColorPicker::pickColor()
 {
     auto selfRef = QtOhos::makeQThreadSafeRef(this);
-    QtOhos::invokeInJsThread(
-        [selfRef](QtOhos::JsState &jsState) {
+    QOhosJsThreadGateway::invoke(
+        [selfRef](QOhosJsState &jsState) {
             jsState.evalToPromiseOrRejectOnThrow("@kit.Penkit.imageFeaturePicker.pickForResult()")
             .onThen(
-                [selfRef](const QtOhos::CallbackInfo &cbInfo) {
+                [selfRef](const QOhosCallbackInfo &cbInfo) {
                     auto pickedColorInfo = cbInfo.getFirstArg<QNapi::Object>(Q_FUNC_INFO);
                     auto color = pickedColorInfo.get<QNapi::Object>("color");
                     QColor qColor(
@@ -66,7 +66,7 @@ void QOhosColorPicker::pickColor()
                         });
                 })
             .onCatch(
-                [](const QtOhos::CallbackInfo &cbInfo) {
+                [](const QOhosCallbackInfo &cbInfo) {
                     QtOhos::logJsCallbackError(cbInfo, "@kit.Penkit.imageFeaturePicker.pickForResult() failed");
                 });
         });
@@ -93,8 +93,8 @@ bool QOhosPlatformServices::hasCapability(Capability capability) const
 
 bool QOhosPlatformServices::openUrl(const QUrl &url)
 {
-    return QtOhos::evalInJsThreadWithPromise<bool>(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<bool> evalPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<bool>(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<bool> evalPromise) {
             auto optMainUiAbility = jsState.defaultQAbility();
             if (!optMainUiAbility) {
                 evalPromise(false);

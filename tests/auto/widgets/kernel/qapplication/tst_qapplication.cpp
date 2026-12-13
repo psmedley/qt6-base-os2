@@ -101,6 +101,10 @@ private slots:
     void exitFromThreadedEventLoop() { QCoreApplicationTestHelper::run(); }
     void exitWithPlugins() { QCoreApplicationTestHelper::run(); }
     void mainAppInAThread() { QCoreApplicationTestHelper::run(); }
+    void deleteLaterFromEventDestructor() { QCoreApplicationTestHelper::run(); }
+    void deleteLaterFromEventDestructorInThread() { QCoreApplicationTestHelper::run(); }
+    void destroyAppFromEventHandler() { QCoreApplicationTestHelper::run(); }
+    void deleteReceiverFromEventDestructor() { QCoreApplicationTestHelper::run(); }
 
     void thread();
     void desktopSettingsAware();
@@ -1334,8 +1338,8 @@ void tst_QApplication::testDeleteLaterProcessEvents5()
 void tst_QApplication::desktopSettingsAware()
 {
 #if QT_CONFIG(process)
-#if defined(Q_OS_HARMONY)
-    QSKIP("Skipped on OHOS: can't launch helper");
+#if defined(Q_OS_ANDROID) || defined(Q_OS_HARMONY)
+    QSKIP("Skipped, cannot launch helper on Android (QTBUG-133037) or HarmonyOS");
 #endif
     QProcess testProcess;
 #ifdef Q_OS_MACOS
@@ -2451,12 +2455,12 @@ QString modalHelperPath()
 #endif
 }
 
-// QTBUG-133037, QTBUG-12673
+// QTBUG-12673
 void tst_QApplication::modalDialog()
 {
 #if QT_CONFIG(process)
-#if defined(Q_OS_HARMONY)
-    QSKIP("Skipped on OHOS: can't launch helper");
+#if defined(Q_OS_ANDROID) || defined(Q_OS_HARMONY)
+    QSKIP("Skipped, cannot launch helper on Android (QTBUG-133037) or HarmonyOS");
 #endif
     QProcess testProcess;
     QStringList arguments;

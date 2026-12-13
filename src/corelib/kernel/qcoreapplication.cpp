@@ -80,7 +80,7 @@
 #if defined(Q_OS_HARMONY) && !defined(QT_BOOTSTRAPPED)
 #include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qnapi_p.h>
-#include <QtCore/private/qohoslogger_p.h>
+#include <QtCore/private/qohosmemoizingjsthreadfetcher_p.h>
 #endif
 
 #ifdef Q_OS_DARWIN
@@ -102,9 +102,6 @@
 
 #if __has_include(<sys/auxv.h>)     // Linux and FreeBSD
 #  include <sys/auxv.h>
-#  if defined(Q_OS_LINUX) && !defined(AT_EXECFN)
-#    define AT_EXECFN 31
-#  endif
 #endif
 
 #ifdef Q_OS_VXWORKS
@@ -207,6 +204,20 @@ QString QCoreApplicationPrivate::appName() const
 
     return applicationName;
 }
+
+#if defined(Q_OS_HARMONY) && !defined(QT_BOOTSTRAPPED)
+static QOhosMemoizingJsThreadFetcher<QString> bundleVersionNameFetcher(
+    [](QOhosJsState &jsState) -> std::optional<QString> {
+        const auto flag = jsState.eval<QNapi::Number>(
+            "@ohos.bundle.bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION");
+        return QString::fromStdString(
+            jsState.eval<QNapi::String>(
+                "@ohos.bundle.bundleManager.getBundleInfoForSelfSync(*).versionName",
+                {flag}));
+    },
+    "BundleInfo.versionName");
+#endif
+
 QString QCoreApplicationPrivate::appVersion() const
 {
     QString applicationVersion;
@@ -233,23 +244,7 @@ QString QCoreApplicationPrivate::appVersion() const
         }
     }
 #elif defined(Q_OS_HARMONY) && !defined(QT_BOOTSTRAPPED)
-    applicationVersion = QOhosJsThreadGateway::eval(
-        [](QOhosJsState &jsState) -> QString {
-            try {
-                const auto flag = jsState.eval<QNapi::Number>(
-                    "@ohos.bundle.bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION");
-                return QString::fromStdString(
-                    jsState.eval<QNapi::String>(
-                        "@ohos.bundle.bundleManager.getBundleInfoForSelfSync(*).versionName",
-                        {flag}));
-            } catch (const Napi::Error &error) {
-                qOhosPrintfError(
-                    "%s: failed to read bundle versionName: %s",
-                    Q_FUNC_INFO, error.what());
-                return QString();
-            }
-        },
-        Q_FUNC_INFO);
+    applicationVersion = bundleVersionNameFetcher.optValue().value_or(QString());
 #endif
     return applicationVersion;
 }
@@ -534,16 +529,7 @@ void QCoreApplicationPrivate::cleanupThreadData()
 #endif
 
         // need to clear the state of the mainData, just in case a new QCoreApplication comes along.
-        const auto locker = qt_scoped_lock(thisThreadData->postEventList.mutex);
-        for (const QPostEvent &pe : std::as_const(thisThreadData->postEventList)) {
-            if (pe.event) {
-                pe.receiver->d_func()->postedEvents.fetchAndSubAcquire(1);
-                pe.event->m_posted = false;
-                delete pe.event;
-            }
-        }
-        thisThreadData->postEventList.clear();
-        thisThreadData->postEventList.recursion = 0;
+        thisThreadData->clearEvents();
         thisThreadData->quitNow = false;
         threadData_clean = true;
     }
@@ -568,19 +554,6 @@ QThread *QCoreApplicationPrivate::mainThread()
 {
     Q_ASSERT(theMainThread.loadRelaxed() != nullptr);
     return theMainThread.loadRelaxed();
-}
-
-void QCoreApplicationPrivate::checkReceiverThread(QObject *receiver)
-{
-    QThread *currentThread = QThread::currentThread();
-    QThread *thr = receiver->thread();
-    Q_ASSERT_X(currentThread == thr || !thr,
-               "QCoreApplication::sendEvent",
-               qPrintable(QString::fromLatin1("Cannot send events to objects owned by a different thread. "
-               "Current thread %1. Receiver '%2' was created in thread %3").arg(
-               QDebug::toString(currentThread), QDebug::toString(receiver), QDebug::toString(thr))));
-    Q_UNUSED(currentThread);
-    Q_UNUSED(thr);
 }
 
 #endif // QT_NO_QOBJECT
@@ -945,6 +918,11 @@ QCoreApplication::~QCoreApplication()
 
     qt_call_post_routines();
 
+#ifndef QT_NO_QOBJECT
+    QCoreApplicationPrivate::is_app_closing = true;
+    QCoreApplicationPrivate::is_app_running = false;
+#endif
+
 #if QT_VERSION < QT_VERSION_CHECK(7, 0, 0)
 #  ifdef __cpp_lib_atomic_ref
     std::atomic_ref(self).store(nullptr, std::memory_order_relaxed);
@@ -956,23 +934,9 @@ QCoreApplication::~QCoreApplication()
     self.storeRelaxed(nullptr);
 #endif
 
-#ifndef QT_NO_QOBJECT
-    QCoreApplicationPrivate::is_app_closing = true;
-    QCoreApplicationPrivate::is_app_running = false;
-#endif
-
 #if QT_CONFIG(thread)
     // Synchronize and stop the global thread pool threads.
-    QThreadPool *globalThreadPool = nullptr;
-    QT_TRY {
-        globalThreadPool = QThreadPool::globalInstance();
-    } QT_CATCH (...) {
-        // swallow the exception, since destructors shouldn't throw
-    }
-    if (globalThreadPool) {
-        globalThreadPool->waitForDone();
-        delete globalThreadPool;
-    }
+    QThreadPoolPrivate::destroyGlobalThreadPool();
 #endif
 
 #ifndef QT_NO_QOBJECT
@@ -1153,6 +1117,9 @@ bool QCoreApplication::notifyInternal2(QObject *receiver, QEvent *event)
     if (!selfRequired)
         return doNotify(receiver, event);
 
+    if (QCoreApplicationPrivate::is_app_closing)
+        return false; // no event delivery while the application is closing
+
 #if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0)
     if (!QThread::isMainThread())
         return false;
@@ -1254,9 +1221,7 @@ static bool doNotify(QObject *receiver, QEvent *event)
         return true;
     }
 
-#ifndef QT_NO_DEBUG
-    QCoreApplicationPrivate::checkReceiverThread(receiver);
-#endif
+    QCoreApplicationPrivate::checkReceiverThread(receiver, "QCoreApplication::notify");
 
     return receiver->isWidgetType() ? false : QCoreApplicationPrivate::notify_helper(receiver, event);
 }
@@ -2484,14 +2449,6 @@ static QString qAppFileName()
     return QString();
 #  elif defined(Q_OS_LINUX)
     // this includes the Embedded Android builds
-
-#    if QT_CONFIG(getauxval)
-    // AT_EXECFN has been provided since v2.6.27; use it if it is an absolute path
-    if (auto ptr = reinterpret_cast<const char *>(getauxval(AT_EXECFN)); ptr && *ptr == '/')
-        return QFile::decodeName(ptr);
-#    endif
-
-    // /proc/self/exe is always is an absolute path
     return QFile::decodeName(qt_readlink("/proc/self/exe"));
 #  elif defined(AT_EXECPATH)
     // seen on FreeBSD, but I suppose the other BSDs could adopt this API
@@ -3463,6 +3420,12 @@ void *QCoreApplication::resolveInterface(const char *name, int revision) const
     struct AndroidApplication : public QAndroidApplication {};
     static AndroidApplication androidApplication;
     QT_NATIVE_INTERFACE_RETURN_IF(QAndroidApplication, &androidApplication);
+#endif
+#if defined(Q_OS_HARMONY)
+    using namespace QNativeInterface;
+    struct HarmonyApplication : public QHarmonyApplication {};
+    static HarmonyApplication harmonyApplication;
+    QT_NATIVE_INTERFACE_RETURN_IF(QHarmonyApplication, &harmonyApplication);
 #endif
     Q_UNUSED(name); Q_UNUSED(revision);
     return nullptr;

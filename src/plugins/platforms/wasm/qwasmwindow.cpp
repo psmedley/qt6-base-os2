@@ -636,10 +636,8 @@ void QWasmWindow::applyWindowState()
     const bool isFullscreen = m_state.testFlag(Qt::WindowFullScreen);
     const bool isMaximized = m_state.testFlag(Qt::WindowMaximized);
 
-    // The screen geometry may be stale if the container element was hidden
-    // (display:none) when created — ResizeObserver doesn't fire for elements
-    // not in the layout. Re-read the geometry now so that fullscreen/maximized
-    // windows get the correct size.
+    // The screen ResizeObserver updates the geometry asynchronously, so a container
+    // just revealed may still read as empty here. Re-read it for fullscreen and maximized.
     if ((isFullscreen || isMaximized) && platformScreen()->geometry().size().isEmpty())
         platformScreen()->updateQScreenSize();
 
@@ -1022,6 +1020,11 @@ QWasmWindowStack<>::PositionPreference QWasmWindow::positionPreferenceFromWindow
 // Returns the wasm input context if it exists and is active, otherwise nullptr.
 QWasmInputContext *QWasmWindow::activeWasmInputContext() const
 {
+    // The input context is switched off while accessibility is enabled. Its key
+    // path does not prevent the browser default, so Tab in a text field moved
+    // focus in the browser on top of the move Qt had just made.
+    if (QWasmAccessibility::isEnabled())
+        return nullptr;
     QWasmInputContext *inputContext = QWasmIntegration::get()->wasmInputContext();
     return inputContext && inputContext->isActive() ? inputContext : nullptr;
 }

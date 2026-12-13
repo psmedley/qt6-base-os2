@@ -21,6 +21,7 @@
 #include <qpa/qplatformintegration.h>
 
 #include <QtCore/qpointer.h>
+#include <QtCore/qscopeguard.h>
 
 Q_LOGGING_CATEGORY(lcTests, "qt.gui.tests")
 
@@ -268,12 +269,15 @@ private slots:
     void basicRawEventTranslationOfIds();
     void multiPointRawEventTranslationOnTouchScreen();
     void multiPointRawEventTranslationOnTouchPad();
+    void touchPadReleaseAfterAcceptedTouchBegin();
     void touchOnMultipleTouchscreens();
     void deleteInEventHandler();
     void deleteInRawEventTranslation();
     void crashInQGraphicsSceneAfterNotHandlingTouchBegin();
     void touchBeginWithGraphicsWidget();
     void testQGuiAppDelivery();
+    void touchCancel();
+    void touchEventAcceptance();
     void testMultiDevice();
     void grabbers_data();
     void grabbers();
@@ -847,9 +851,9 @@ void tst_QTouchEvent::multiPointRawEventTranslationOnTouchScreen()
     QPoint centerPos = touchWidget.rect().center();
     QPoint leftScenePos = leftWidget.mapToParent(leftPos);
     QPoint rightScenePos = rightWidget.mapToParent(rightPos);
-    QPoint leftScreenPos = leftWidget.mapToGlobal(leftPos);
-    QPoint rightScreenPos = rightWidget.mapToGlobal(rightPos);
-    QPoint centerScreenPos = touchWidget.mapToGlobal(centerPos);
+    const QPointF leftScreenPos = leftWidget.mapToGlobal(QPointF(leftPos));
+    const QPointF rightScreenPos = rightWidget.mapToGlobal(QPointF(rightPos));
+    const QPointF centerScreenPos = touchWidget.mapToGlobal(QPointF(centerPos));
 
     // generate TouchBegins on both leftWidget and rightWidget
     auto touchSequence = QTest::touchEvent(touchWidget.windowHandle(), touchScreenDevice);
@@ -1366,6 +1370,57 @@ void tst_QTouchEvent::multiPointRawEventTranslationOnTouchPad()
     }
 }
 
+void tst_QTouchEvent::touchPadReleaseAfterAcceptedTouchBegin()
+{
+    // In widgets without WA_TouchPadAcceptSingleTouchEvents set (the default),
+    // a lone touch point is suppressed on macOS. Once a second touch point is
+    // pressed they are both delivered. At that point the moves, ends, and cancellations
+    // of both touch points, including the first one that was initially supressed,
+    // needs to be delivered, even if we fall down to only a single active point,
+    // as otherwise the widget will get a stuck point that never ends.
+
+#if !defined(Q_OS_MACOS)
+    QSKIP("Single-touch supression in widgets is only enabled on macOS");
+#endif
+
+    if (!QGuiApplicationPrivate::platformIntegration()->hasCapability(QPlatformIntegration::WindowActivation))
+        QSKIP("QWindow::requestActivate() is not supported.");
+
+    tst_QTouchEventWidget touchWidget;
+    touchWidget.setObjectName("touchWidget");
+    touchWidget.setWindowTitle(QTest::currentTestFunction());
+    touchWidget.setAttribute(Qt::WA_AcceptTouchEvents);
+    touchWidget.setGeometry(100, 100, 400, 300);
+    QVERIFY(!touchWidget.testAttribute(Qt::WA_TouchPadAcceptSingleTouchEvents));
+
+    touchWidget.show();
+    QVERIFY(QTest::qWaitForWindowActive(&touchWidget));
+
+    QPointingDevicePrivate::get(touchPadDevice)->activePoints.clear(); // in case other tests left dangling state
+
+    const QPoint pos = touchWidget.rect().center();
+    auto seq = QTest::touchEvent(&touchWidget, touchPadDevice, false);
+
+    // Two points press together, so the sequence is not suppressed and the
+    // widget accepts the TouchBegin.
+    seq.press(0, pos).press(1, pos).commit();
+    QVERIFY(touchWidget.seenTouchBegin);
+    QVERIFY(!touchWidget.seenTouchEnd);
+
+    // Release the first point while the second stays down. Two points remain in
+    // the event, so this is delivered as a TouchUpdate.
+    seq.release(0, pos).stationary(1).commit();
+    QVERIFY(touchWidget.seenTouchUpdate);
+    QVERIFY(!touchWidget.seenTouchEnd);
+
+    // Release the last remaining point on its own. It arrives as a single touch
+    // point, which is only delivered because the widget accepted the TouchBegin.
+    seq.release(1, pos).commit();
+    QVERIFY(touchWidget.seenTouchEnd);
+    QCOMPARE(touchWidget.touchEndPoints.size(), 1);
+    QCOMPARE(touchWidget.touchEndPoints.first().id(), 1);
+}
+
 void tst_QTouchEvent::basicRawEventTranslationOfIds()
 {
     tst_QTouchEventWidget touchWidget;
@@ -1789,7 +1844,8 @@ bool WindowTouchEventFilter::eventFilter(QObject *, QEvent *event)
 {
     if (event->type() == QEvent::TouchBegin
             || event->type() == QEvent::TouchUpdate
-            || event->type() == QEvent::TouchEnd) {
+            || event->type() == QEvent::TouchEnd
+            || event->type() == QEvent::TouchCancel) {
         QTouchEvent *te = static_cast<QTouchEvent *>(event);
         TouchInfo &td = d[te->pointingDevice()];
         if (event->type() == QEvent::TouchBegin)
@@ -1851,6 +1907,105 @@ void tst_QTouchEvent::testQGuiAppDelivery()
     QCOMPARE(filter.d.contains(touchScreenDevice), true);
     QCOMPARE(filter.d.value(touchScreenDevice).points.size(), 3);
     QCOMPARE(filter.d.value(touchScreenDevice).lastSeenType, QEvent::TouchEnd);
+}
+
+void tst_QTouchEvent::touchCancel()
+{
+    QWindow w;
+    w.setGeometry(100, 100, 100, 100);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+
+    WindowTouchEventFilter filter;
+    w.installEventFilter(&filter);
+
+    auto devPriv = QPointingDevicePrivate::get(touchScreenDevice);
+    devPriv->activePoints.clear(); // in case other tests left dangling state
+
+    auto seq = QTest::touchEvent(&w, touchScreenDevice, false);
+    seq.press(0, QPoint(30, 30)).commit(); // TouchBegin
+    QCOMPARE(filter.d.value(touchScreenDevice).lastSeenType, QEvent::TouchBegin);
+    QCOMPARE(devPriv->activePoints.count(), 1);
+
+    seq.cancel();
+
+    // The window with active touches must be told the sequence was cancelled,
+    QCOMPARE(filter.d.value(touchScreenDevice).lastSeenType, QEvent::TouchCancel);
+    // and the cancelled points must not linger in the device's active points.
+    QCOMPARE(devPriv->activePoints.count(), 0);
+}
+
+struct TouchAcceptanceWindow : public QWindow
+{
+    bool acceptTouch = true;
+    bool acceptMouse = false;
+
+    void touchEvent(QTouchEvent *ev) override
+    {
+        ev->setAccepted(acceptTouch);
+    }
+    void mousePressEvent(QMouseEvent *ev) override
+    {
+        ev->setAccepted(acceptMouse);
+    }
+    void mouseReleaseEvent(QMouseEvent *ev) override
+    {
+        ev->setAccepted(acceptMouse);
+    }
+};
+
+void tst_QTouchEvent::touchEventAcceptance()
+{
+    // Keep mouse synthesis off while checking the acceptance of the touch event
+    // itself; restore whatever an earlier test may have left set.
+    const bool synthMouse = QCoreApplication::testAttribute(Qt::AA_SynthesizeMouseForUnhandledTouchEvents);
+    QCoreApplication::setAttribute(Qt::AA_SynthesizeMouseForUnhandledTouchEvents, false);
+    const auto restoreSynthMouse = qScopeGuard([synthMouse] {
+        QCoreApplication::setAttribute(Qt::AA_SynthesizeMouseForUnhandledTouchEvents, synthMouse);
+    });
+
+    TouchAcceptanceWindow w;
+    w.setGeometry(100, 100, 100, 100);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+
+    QPointingDevicePrivate::get(touchScreenDevice)->activePoints.clear(); // clear any dangling state
+
+    const QPoint pos(20, 20);
+    const QPoint movedPos(30, 30);
+
+    // A window that accepts the touch reports acceptance for every phase.
+    w.acceptTouch = true;
+    {
+        auto seq = QTest::touchEvent(&w, touchScreenDevice, false);
+        QVERIFY(seq.press(0, pos).commit());        // TouchBegin
+        QVERIFY(seq.move(0, movedPos).commit());    // TouchUpdate
+        QVERIFY(seq.cancel());                      // TouchCancel
+        QVERIFY(seq.press(0, pos).commit());        // TouchBegin
+        QVERIFY(seq.release(0, pos).commit());      // TouchEnd
+    }
+
+    // A window that ignores the touch reports non-acceptance for every phase.
+    w.acceptTouch = false;
+    {
+        auto seq = QTest::touchEvent(&w, touchScreenDevice, false);
+        QVERIFY(!seq.press(0, pos).commit());
+        QVERIFY(!seq.move(0, movedPos).commit());
+        QVERIFY(!seq.cancel());
+        QVERIFY(!seq.press(0, pos).commit());
+        QVERIFY(!seq.release(0, pos).commit());
+    }
+
+    // An unhandled touch that produces an accepted synthesized mouse event is
+    // reported as accepted.
+    QCoreApplication::setAttribute(Qt::AA_SynthesizeMouseForUnhandledTouchEvents, true);
+    w.acceptTouch = false;
+    w.acceptMouse = true;
+    {
+        auto seq = QTest::touchEvent(&w, touchScreenDevice, false);
+        QVERIFY(seq.press(0, pos).commit());
+        seq.release(0, pos).commit();
+    }
 }
 
 void tst_QTouchEvent::testMultiDevice()

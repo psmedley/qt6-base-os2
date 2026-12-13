@@ -42,6 +42,8 @@
 #include <qpa/qplatforminputcontext.h>
 #include <qpa/qplatformtheme.h>
 #include <QDebug>
+#include <QtCore/qbytearrayview.h>
+#include <QtCore/qscopeguard.h>
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -414,13 +416,10 @@ void QWaylandInputDevice::seat_capabilities(uint32_t caps)
 
         auto *pointerGestures = mQDisplay->pointerGestures();
         if (pointerGestures) {
-              QInputDevice::Capabilities  pointerCapabilities = QInputDevice::Capability::Position
-                                                             | QInputDevice::Capability::PixelScroll
-                                                             | QInputDevice::Capability::Scroll;
             // NOTE: The name of the device and its system ID are not exposed on Wayland.
             mTouchPadDevice = new QPointingDevice(
                     QLatin1StringView("touchpad"), 0, QInputDevice::DeviceType::TouchPad,
-                    QPointingDevice::PointerType::Finger, pointerCapabilities,
+                    QPointingDevice::PointerType::Finger, QInputDevice::Capability::Position,
                     MaxTouchPoints, 0, mSeatName, QPointingDeviceUniqueId(), this);
             QWindowSystemInterface::registerInputDevice(mTouchPadDevice);
             mPointerGesturePinch.reset(pointerGestures->createPointerGesturePinch(this));
@@ -1241,6 +1240,7 @@ bool QWaylandInputDevice::Pointer::isDefinitelyTerminated(QtWayland::wl_pointer:
 
 void QWaylandInputDevice::Keyboard::keyboard_keymap(uint32_t format, int32_t fd, uint32_t size)
 {
+    const auto fdCloser = qScopeGuard([fd] { close(fd); });
     mKeymapFormat = format;
 #if QT_CONFIG(xkbcommon)
     if (format == WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP)
@@ -1248,30 +1248,37 @@ void QWaylandInputDevice::Keyboard::keyboard_keymap(uint32_t format, int32_t fd,
 
     if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
         qCWarning(lcQpaWayland) << "unknown keymap format:" << format;
-        close(fd);
         return;
     }
 
     char *map_str = static_cast<char *>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
-    if (map_str == MAP_FAILED) {
-        close(fd);
+    if (map_str == MAP_FAILED)
         return;
-    }
 
-    mXkbKeymap.reset(xkb_keymap_new_from_string(mParent->mQDisplay->xkbContext(), map_str,
+    // We need to be able to cope with a non 0-terminated map_str, but we also need to make
+    // sure that map_str does not contain any 0-bytes at all, as older libxkbcommon cannot
+    // deal with those and fail (e.g. RHEL 9.6 and Ubuntu 22.04)
+    mXkbKeymap.reset(xkb_keymap_new_from_buffer(mParent->mQDisplay->xkbContext(),
+                                                map_str,
+                                                strnlen(map_str, size),
                                                 XKB_KEYMAP_FORMAT_TEXT_V1,
                                                 XKB_KEYMAP_COMPILE_NO_FLAGS));
-    QXkbCommon::verifyHasLatinLayout(mXkbKeymap.get());
+
+    if (mXkbKeymap) {
+        QXkbCommon::verifyHasLatinLayout(mXkbKeymap.get());
+    } else {
+        qCDebug(lcQpaWaylandInput) << "failed to compile a keymap, size =" << size
+                                   << ", keymap string:\n"
+                                   << QByteArrayView(map_str, strnlen(map_str, size));
+    }
 
     munmap(map_str, size);
-    close(fd);
 
     if (mXkbKeymap)
         mXkbState.reset(xkb_state_new(mXkbKeymap.get()));
     else
         mXkbState.reset(nullptr);
 #else
-    Q_UNUSED(fd);
     Q_UNUSED(size);
 #endif
 }

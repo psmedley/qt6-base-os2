@@ -4,10 +4,12 @@
 #include "qcore_ohos_p.h"
 #include <QtCore/qmetaobject.h>
 #include <QtCore/private/qohoslogger_p.h>
+#include <charconv>
 #include <deque>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <napi.h>
 #include <tuple>
 
@@ -34,7 +36,7 @@ QOhosJsThreadOps &QOhosJsThreadOps::instance()
     return *qOhosJsThreadOpsInstance;
 }
 
-void QOhosJsThreadGateway::invoke(std::function<void(QOhosJsState &)> task)
+void QOhosJsThreadGateway::invoke(std::function<void(QOhosJsState &)> &&task)
 {
     QOhosJsThreadOps::instance().invoke(std::move(task));
 }
@@ -240,13 +242,14 @@ QPointer<QObject> QObjectThreadSafeRef::data() const
     return objRef ? objRef->obj : nullptr;
 }
 
-void QObjectThreadSafeRef::visitInQtThreadIfAlive(std::function<void(QObject &)> visitFunc) const
+void QObjectThreadSafeRef::visitInQtThreadIfAlive(std::function<void(QObject &)> &&visitFunc) const
 {
     invokeInQtThread(
-        [objRef = *this, visitFunc = std::move(visitFunc)]() {
+        [objRef = *this, sharedVisitFunc = takeFunctionToSharedPtr(visitFunc)]() {
+            const auto takenVisitFunc = std::exchange(*sharedVisitFunc, nullptr);
             QPointer<QObject> obj = objRef.data();
             if (!obj.isNull())
-                visitFunc(*obj);
+                takenVisitFunc(*obj);
         });
 }
 
@@ -264,44 +267,41 @@ QtState &getQtState()
     return getQtStateImpl();
 }
 
-void invokeInQtThread(std::function<void()> task)
+void invokeInQtThread(std::function<void()> &&task)
 {
-    getQtStateImpl().invokeTask(std::move(task));
+    getQtStateImpl().invokeTask(
+        [sharedTask = takeFunctionToSharedPtr(task)]() {
+            const auto takenTask = std::exchange(*sharedTask, nullptr);
+            takenTask();
+        });
 }
 
 void logJsCallbackError(const QOhosCallbackInfo &cbInfo, const char *errorMessagePrefix)
 {
-    static const std::pair<const char *, bool (QNapi::Value::*)() const> errorPropsDefs[] = {
-        {"name", &QNapi::Value::IsString},
-        {"message", &QNapi::Value::IsString},
-        {"code", &QNapi::Value::IsNumber},
-    };
-
     Napi::HandleScope funcScope(cbInfo.Env());
 
     auto optCbArg = cbInfo.Length() != 0
         ? cbInfo.getFirstArg<QNapi::Value>(Q_FUNC_INFO)
         : cbInfo.Env().Undefined();
-    auto error = optCbArg.IsObject()
-        ? QNapi::checkedCast<QNapi::Object>(optCbArg)
-        : QNapi::Object::New(cbInfo.Env());
+    auto errorInfo = tryExtractErrorInfoFromJsError(optCbArg);
+    auto optCodeStr = errorInfo.optCode
+        ? std::optional(std::to_string(*errorInfo.optCode))
+        : std::nullopt;
 
     std::string errorDetailsStr;
-    for (const auto &propDef : errorPropsDefs) {
-        const auto *propName = propDef.first;
-        const auto &typeCheckMemFun = propDef.second;
-
-        auto optProp = QNapi::getPropOrUndefined(error, propName);
-        if ((optProp.*typeCheckMemFun)()) {
-            std::string propStr = optProp.ToString();
-            if (!errorDetailsStr.empty())
-                errorDetailsStr += ", ";
-            errorDetailsStr += propName;
-            errorDetailsStr += "='";
-            errorDetailsStr += propStr;
-            errorDetailsStr += "'";
-        }
-    }
+    auto appendErrorDetail = [&](const char *propName, const std::optional<std::string> &optPropStr) {
+        if (!optPropStr)
+            return;
+        if (!errorDetailsStr.empty())
+            errorDetailsStr += ", ";
+        errorDetailsStr += propName;
+        errorDetailsStr += "='";
+        errorDetailsStr += *optPropStr;
+        errorDetailsStr += "'";
+    };
+    appendErrorDetail("name", errorInfo.optName);
+    appendErrorDetail("message", errorInfo.optMessage);
+    appendErrorDetail("code", optCodeStr);
 
     std::string errorStr = errorMessagePrefix;
     if (!errorDetailsStr.empty()) {
@@ -310,6 +310,50 @@ void logJsCallbackError(const QOhosCallbackInfo &cbInfo, const char *errorMessag
     }
 
     qOhosPrintfError("%s", errorStr.c_str());
+}
+
+namespace {
+
+std::optional<std::int64_t> tryMapJsErrorCodeToInt64(QNapi::Value optCodeProp)
+{
+    if (optCodeProp.IsNumber())
+        return QNapi::checkedCast<QNapi::Number>(optCodeProp).Int64Value();
+
+    if (!optCodeProp.IsString())
+        return std::nullopt;
+
+    std::string codeStr = optCodeProp.ToString();
+    const auto *codeStrEnd = codeStr.data() + codeStr.size();
+    std::int64_t code = 0;
+    auto parseResult = std::from_chars(codeStr.data(), codeStrEnd, code);
+
+    return parseResult.ec == std::errc() && parseResult.ptr == codeStrEnd
+        ? std::optional(code)
+        : std::nullopt;
+}
+
+}
+
+QOhosJsErrorInfo tryExtractErrorInfoFromJsError(QNapi::Value jsErrorOrEmpty)
+{
+    if (jsErrorOrEmpty.IsEmpty() || !jsErrorOrEmpty.IsObject())
+        return {};
+
+    Napi::HandleScope funcScope(jsErrorOrEmpty.Env());
+
+    auto optNameProp = QNapi::getPropOrUndefined(jsErrorOrEmpty, "name");
+    auto optMessageProp = QNapi::getPropOrUndefined(jsErrorOrEmpty, "message");
+    auto optCodeProp = QNapi::getPropOrUndefined(jsErrorOrEmpty, "code");
+
+    return QOhosJsErrorInfo {
+        .optName = optNameProp.IsString()
+            ? std::optional(optNameProp.ToString().Utf8Value())
+            : std::nullopt,
+        .optMessage = optMessageProp.IsString()
+            ? std::optional(optMessageProp.ToString().Utf8Value())
+            : std::nullopt,
+        .optCode = tryMapJsErrorCodeToInt64(optCodeProp),
+    };
 }
 
 std::function<void(const QOhosCallbackInfo &)> makeErrorLoggingJsCallback(std::string callContext)

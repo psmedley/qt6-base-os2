@@ -57,6 +57,8 @@ private slots:
 
     void createAlphaMask_data();
     void createAlphaMask();
+    void createAlphaMaskFormats_data();
+    void createAlphaMaskFormats();
 #ifndef QT_NO_IMAGE_HEURISTIC_MASK
     void createHeuristicMask();
 #endif
@@ -106,6 +108,8 @@ private slots:
     void smoothScale4();
 
     void smoothScaleBig();
+    void smoothScaleBigDownscale_data();
+    void smoothScaleBigDownscale();
     void smoothScaleAlpha();
     void smoothScaleFormats_data();
     void smoothScaleFormats();
@@ -117,6 +121,7 @@ private slots:
     void transformed_data();
     void transformed();
     void transformed2();
+    void transformedHugeScale();
 
     void scaled();
 
@@ -1040,6 +1045,49 @@ void tst_QImage::createAlphaMask()
     QVERIFY(qAbs(sumAlpha2 * 255 / pixelsInLines - alpha2) < threshold);
 }
 
+void tst_QImage::createAlphaMaskFormats_data()
+{
+    QTest::addColumn<QImage::Format>("format");
+
+    for (int i = QImage::Format_Mono; i < QImage::NImageFormats; ++i)
+        QTest::addRow("%s", formatToString(QImage::Format(i)).data()) << QImage::Format(i);
+}
+
+void tst_QImage::createAlphaMaskFormats()
+{
+    QFETCH(QImage::Format, format);
+
+    // Left half opaque, right half fully transparent
+    QImage argb(61, 8, QImage::Format_ARGB32);
+    for (int y = 0; y < argb.height(); ++y) {
+        for (int x = 0; x < argb.width(); ++x)
+            argb.setPixel(x, y, qRgba(255, 255, 255, x < argb.width() / 2 ? 255 : 0));
+    }
+    QImage image = argb.convertToFormat(format);
+    const bool hasAlpha = image.hasAlphaChannel();
+    // A format without alpha may keep the source alpha in its padding bits,
+    // so give it an opaque image
+    if (!hasAlpha)
+        image = argb.convertToFormat(QImage::Format_RGB32).convertToFormat(format);
+    QCOMPARE(image.format(), format);
+
+    for (Qt::ImageConversionFlag flag : { Qt::DiffuseAlphaDither, Qt::OrderedAlphaDither,
+                                          Qt::ThresholdAlphaDither }) {
+        const QImage mask = image.createAlphaMask(flag);
+        if (format == QImage::Format_RGB32) { // has no alpha mask
+            QVERIFY(mask.isNull());
+            continue;
+        }
+        QCOMPARE(mask.size(), image.size());
+        for (int y = 0; y < mask.height(); ++y) {
+            for (int x = 0; x < mask.width(); ++x) {
+                const bool opaque = !hasAlpha || x < image.width() / 2;
+                QCOMPARE(mask.pixelIndex(x, y), opaque ? 1 : 0);
+            }
+        }
+    }
+}
+
 void tst_QImage::dotsPerMeterZero()
 {
     QImage img(100, 100, QImage::Format_RGB32);
@@ -1960,6 +2008,46 @@ void tst_QImage::smoothScaleBig()
     QCOMPARE(wideScaled.pixel(0, 0), QRgb(0x0));
 }
 
+void tst_QImage::smoothScaleBigDownscale_data()
+{
+    QTest::addColumn<QImage::Format>("format");
+    QTest::addColumn<int>("targetSize");
+    QTest::addColumn<bool>("vertical");
+
+    for (auto format :
+         { QImage::Format_ARGB32_Premultiplied, QImage::Format_RGBA64_Premultiplied }) {
+        for (int targetSize : { 140000, 262144, 262145 }) {
+            for (bool vertical : { false, true }) {
+                QTest::addRow("%d_%d_%s", int(format), targetSize, vertical ? "v" : "h")
+                        << format << targetSize << vertical;
+            }
+        }
+    }
+}
+
+void tst_QImage::smoothScaleBigDownscale()
+{
+    // Filter weights must not overflow for big target sizes
+    QFETCH(QImage::Format, format);
+    QFETCH(int, targetSize);
+    QFETCH(bool, vertical);
+
+    const int bigValue = targetSize + targetSize / 4;
+    QImage img = vertical ? QImage(2, bigValue, format) : QImage(bigValue, 2, format);
+    img.fill(QColor(0x10, 0x20, 0x30));
+    const QSize targetSz = vertical ? QSize(2, targetSize) : QSize(targetSize, 2);
+    const QImage scaled = img.scaled(targetSz, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
+    QCOMPARE(scaled.size(), targetSz);
+    for (int y = 0; y < scaled.height(); ++y) {
+        for (int x = 0; x < scaled.width(); ++x) {
+            if (scaled.pixel(x, y) != qRgb(0x10, 0x20, 0x30))
+                QFAIL(qPrintable(
+                        QString::asprintf("Wrong pixel %08x at %d,%d", scaled.pixel(x, y), x, y)));
+        }
+    }
+}
+
 void tst_QImage::smoothScaleAlpha()
 {
     QImage src(128, 128, QImage::Format_ARGB32_Premultiplied);
@@ -2237,6 +2325,21 @@ void tst_QImage::transformed2()
         QCOMPARE(actual.convertToFormat(QImage::Format_ARGB32_Premultiplied),
                  expected.convertToFormat(QImage::Format_ARGB32_Premultiplied));
     }
+}
+
+void tst_QImage::transformedHugeScale()
+{
+    // Target size out of int range must not overflow
+    QImage img(10, 10, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::red);
+    for (auto mode : { Qt::FastTransformation, Qt::SmoothTransformation }) {
+        QVERIFY(img.transformed(QTransform::fromScale(1e10, 1), mode).isNull());
+        QVERIFY(img.transformed(QTransform::fromScale(1, -1e10), mode).isNull());
+        QVERIFY(img.transformed(QTransform::fromScale(qInf(), 1), mode).isNull());
+        QVERIFY(img.transformed(QTransform::fromScale(1e10, 1).rotate(30), mode).isNull());
+    }
+    // Target width fits int, but doubling it does not
+    QVERIFY(img.transformed(QTransform::fromScale(2e8, 1)).isNull());
 }
 
 void tst_QImage::scaled()

@@ -17,6 +17,16 @@ __qt_internal_cmake_include_guard(GLOBAL GUARD_KEY "QtPublicSbomHelpers")
 # The default value is "sbom".
 #
 # SUPPLIER, SUPPLIER_URL, DOCUMENT_NAMESPACE, COPYRIGHTS are self-explanatory.
+#
+# PROJECT_LICENSE_CONCLUDED_EXPRESSION and PROJECT_LICENSE_DECLARED_EXPRESSION are the license
+# expressions recorded for the project package.
+# LICENSE_EXPRESSION is a compatibility alias of PROJECT_LICENSE_CONCLUDED_EXPRESSION and is
+# only used if the latter is not set.
+# If neither of the two new options is given, the value of LICENSE_EXPRESSION is recorded in
+# both fields. Setting either of the two disables the mirroring.
+#
+# MIRROR_TARGET_LICENSE_DECLARED_EXPRESSION records the concluded expression of each target
+# package as its declared one as well, except for third party and system entities.
 function(_qt_internal_sbom_begin_project)
     # Allow opt out via an internal variable. Will be used in CI for repos like qtqa.
     if(QT_INTERNAL_FORCE_NO_GENERATE_SBOM)
@@ -31,6 +41,9 @@ function(_qt_internal_sbom_begin_project)
 
     set(opt_args
         USE_GIT_VERSION
+        MIRROR_TARGET_LICENSE_DECLARED_EXPRESSION
+        NO_DEFAULT_TARGET_LICENSE_CONCLUDED_EXPRESSION
+        NO_DEFAULT_TARGET_LICENSE_DECLARED_EXPRESSION
         __QT_INTERNAL_HANDLE_QT_REPO
         NO_AUTO_DOCUMENT_NAMESPACE_INFIX
         NO_AUTO_SEARCH_EXTERNAL_DOCUMENTS_IN_CMAKE_PATHS
@@ -41,6 +54,10 @@ function(_qt_internal_sbom_begin_project)
         INSTALL_PREFIX
         INSTALL_SBOM_DIR
         LICENSE_EXPRESSION
+        PROJECT_LICENSE_CONCLUDED_EXPRESSION
+        PROJECT_LICENSE_DECLARED_EXPRESSION
+        DEFAULT_TARGET_LICENSE_CONCLUDED_EXPRESSION
+        DEFAULT_TARGET_LICENSE_DECLARED_EXPRESSION
         SUPPLIER
         SUPPLIER_URL
         DOWNLOAD_LOCATION
@@ -307,17 +324,61 @@ function(_qt_internal_sbom_begin_project)
     _qt_internal_path_join(repo_spdx_install_path_cydx
         "\$ENV{DESTDIR}${install_prefix}" "${repo_spdx_relative_install_path_cydx}")
 
-    if(arg_LICENSE_EXPRESSION)
-        set(repo_license "${arg_LICENSE_EXPRESSION}")
+    if(arg_PROJECT_LICENSE_CONCLUDED_EXPRESSION)
+        set(repo_license_concluded "${arg_PROJECT_LICENSE_CONCLUDED_EXPRESSION}")
+    elseif(arg_LICENSE_EXPRESSION)
+        set(repo_license_concluded "${arg_LICENSE_EXPRESSION}")
     else()
-        # Default to NOASSERTION for root repo SPDX packages, because we have some repos
+        # Default to NOASSERTION for Qt root repo SPDX packages, because we have some repos
         # with multiple licenses and AND-ing them together will create a giant unreadable list.
         # It's better to rely on the more granular package licenses.
-        set(repo_license "")
+        set(repo_license_concluded "")
     endif()
-    if(repo_license)
-        list(APPEND begin_project_generate_args_spdx LICENSE "${repo_license}")
-        list(APPEND begin_project_generate_args_cydx LICENSE "${repo_license}")
+
+    # Fall back to the concluded license, when neither of the new options are given. Behavior kept
+    # for backwards compatibility with LICENSE_EXPRESSION, which recorded the same value in both
+    # fields.
+    set(repo_license_declared "")
+    if(arg_PROJECT_LICENSE_DECLARED_EXPRESSION)
+        set(repo_license_declared "${arg_PROJECT_LICENSE_DECLARED_EXPRESSION}")
+    elseif(NOT arg_PROJECT_LICENSE_CONCLUDED_EXPRESSION)
+        set(repo_license_declared "${repo_license_concluded}")
+    endif()
+
+    set(default_target_license_concluded "")
+    if(NOT arg_NO_DEFAULT_TARGET_LICENSE_CONCLUDED_EXPRESSION)
+        set(default_target_license_concluded
+            "${arg_DEFAULT_TARGET_LICENSE_CONCLUDED_EXPRESSION}")
+    endif()
+
+    set(default_target_license_declared "")
+    if(NOT arg_NO_DEFAULT_TARGET_LICENSE_DECLARED_EXPRESSION)
+        set(default_target_license_declared
+            "${arg_DEFAULT_TARGET_LICENSE_DECLARED_EXPRESSION}")
+    endif()
+
+    set(mirror_target_license_declared_expression "")
+    if(arg_MIRROR_TARGET_LICENSE_DECLARED_EXPRESSION)
+        set(mirror_target_license_declared_expression "TRUE")
+    endif()
+
+    set_property(GLOBAL PROPERTY
+        _qt_internal_sbom_mirror_target_license_declared_expression
+        "${mirror_target_license_declared_expression}")
+    set_property(GLOBAL PROPERTY
+        _qt_internal_sbom_default_target_license_concluded_expression
+        "${default_target_license_concluded}")
+    set_property(GLOBAL PROPERTY
+        _qt_internal_sbom_default_target_license_declared_expression
+        "${default_target_license_declared}")
+
+    if(repo_license_concluded)
+        list(APPEND begin_project_generate_args_spdx LICENSE_CONCLUDED "${repo_license_concluded}")
+        list(APPEND begin_project_generate_args_cydx LICENSE_CONCLUDED "${repo_license_concluded}")
+    endif()
+    if(repo_license_declared)
+        list(APPEND begin_project_generate_args_spdx LICENSE_DECLARED "${repo_license_declared}")
+        list(APPEND begin_project_generate_args_cydx LICENSE_DECLARED "${repo_license_declared}")
     endif()
 
     if(arg_COPYRIGHTS)
@@ -506,12 +567,20 @@ endfunction()
 # Check various internal options to decide which sbom generation operations should be setup.
 # Considered operations are generation of a JSON sbom, validation of the SBOM, NTIA checker, etc.
 function(_qt_internal_sbom_setup_project_ops)
+    _qt_internal_sbom_get_project_ops(options)
+    _qt_internal_sbom_setup_project_ops_generation(${options})
+endfunction()
+
+# Returns in out_var the list of sbom operations that should be set up, based on the public and
+# internal option variables, as well as any set opt outs.
+function(_qt_internal_sbom_get_project_ops out_var)
     set(options "")
 
-    if(QT_SBOM_GENERATE_JSON
+    if((QT_SBOM_GENERATE_JSON
             OR QT_SBOM_GENERATE_SPDX_V2_JSON
             OR QT_INTERNAL_SBOM_GENERATE_JSON
             OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+            AND NOT QT_SBOM_NO_GENERATE_SPDX_V2_JSON)
         list(APPEND options GENERATE_JSON)
     endif()
 
@@ -519,78 +588,121 @@ function(_qt_internal_sbom_setup_project_ops)
     # The user can explicitly request to fail the build if dependencies are not found.
     # error out. For internal options that the CI uses, we always want to fail the build if the
     # deps are not found.
-    if(QT_SBOM_REQUIRE_GENERATE_JSON
+    if((QT_SBOM_REQUIRE_GENERATE_JSON
             OR QT_SBOM_REQUIRE_GENERATE_SPDX_V2_JSON
             OR QT_INTERNAL_SBOM_GENERATE_JSON
             OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+            AND NOT QT_SBOM_NO_REQUIRE_GENERATE_SPDX_V2_JSON)
         list(APPEND options GENERATE_JSON_REQUIRED)
     endif()
 
-    if(QT_SBOM_VERIFY
+    if((QT_SBOM_VERIFY
             OR QT_SBOM_VERIFY_SPDX_V2
             OR QT_INTERNAL_SBOM_VERIFY
             OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+            AND NOT QT_SBOM_NO_VERIFY_SPDX_V2)
         list(APPEND options VERIFY_SBOM)
     endif()
 
     # Do the same requirement check for SBOM verification.
-    if(QT_SBOM_REQUIRE_VERIFY
+    if((QT_SBOM_REQUIRE_VERIFY
             OR QT_SBOM_REQUIRE_VERIFY_SPDX_V2
             OR QT_INTERNAL_SBOM_VERIFY
             OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+            AND NOT QT_SBOM_NO_REQUIRE_VERIFY_SPDX_V2)
         list(APPEND options VERIFY_SBOM_REQUIRED)
     endif()
 
-    if(QT_SBOM_GENERATE_CYDX_V1_6)
+    if(QT_SBOM_GENERATE_CYDX_V1_6 AND NOT QT_SBOM_NO_GENERATE_CYDX_V1_6)
         list(APPEND options GENERATE_CYCLONE_DX_V1_6)
     endif()
 
-    if(QT_SBOM_REQUIRE_GENERATE_CYDX_V1_6)
+    if(QT_SBOM_REQUIRE_GENERATE_CYDX_V1_6 AND NOT QT_SBOM_NO_REQUIRE_GENERATE_CYDX_V1_6)
         list(APPEND options GENERATE_CYCLONE_DX_V1_6_REQUIRED)
     endif()
 
-    if(QT_SBOM_VERIFY_CYDX_V1_6)
+    if(QT_SBOM_VERIFY_CYDX_V1_6 AND NOT QT_SBOM_NO_VERIFY_CYDX_V1_6)
         list(APPEND options VERIFY_CYCLONE_DX_V1_6)
     endif()
 
-    if(QT_SBOM_REQUIRE_VERIFY_CYDX_V1_6)
+    if(QT_SBOM_REQUIRE_VERIFY_CYDX_V1_6 AND NOT QT_SBOM_NO_REQUIRE_VERIFY_CYDX_V1_6)
         list(APPEND options VERIFY_CYCLONE_DX_V1_6_REQUIRED)
     endif()
 
-    if(QT_SBOM_VERBOSE_CYDX_V1_6)
+    if(QT_SBOM_VERBOSE_CYDX_V1_6 AND NOT QT_SBOM_NO_VERBOSE_CYDX_V1_6)
         list(APPEND options VERBOSE_CYCLONE_DX_V1_6)
     endif()
 
-    if(QT_SBOM_VERIFY_NTIA_COMPLIANT
-            OR QT_INTERNAL_SBOM_VERIFY_NTIA_COMPLIANT OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+    if((QT_SBOM_VERIFY_NTIA_COMPLIANT
+            OR QT_INTERNAL_SBOM_VERIFY_NTIA_COMPLIANT
+            OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+            AND NOT QT_SBOM_NO_VERIFY_NTIA_COMPLIANT)
         list(APPEND options VERIFY_NTIA_COMPLIANT)
     endif()
 
-    if(QT_SBOM_SHOW_TABLE OR QT_INTERNAL_SBOM_SHOW_TABLE OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+    if((QT_SBOM_SHOW_TABLE
+            OR QT_INTERNAL_SBOM_SHOW_TABLE
+            OR QT_INTERNAL_SBOM_DEFAULT_CHECKS)
+            AND NOT QT_SBOM_NO_SHOW_TABLE)
         list(APPEND options SHOW_TABLE)
     endif()
 
-    if(QT_SBOM_AUDIT OR QT_INTERNAL_SBOM_AUDIT OR QT_INTERNAL_SBOM_AUDIT_NO_ERROR)
+    if((QT_SBOM_AUDIT
+            OR QT_INTERNAL_SBOM_AUDIT
+            OR QT_INTERNAL_SBOM_AUDIT_NO_ERROR)
+            AND NOT QT_SBOM_NO_AUDIT)
         list(APPEND options AUDIT)
     endif()
 
-    if(QT_SBOM_AUDIT_NO_ERROR OR QT_INTERNAL_SBOM_AUDIT_NO_ERROR)
+    if((QT_SBOM_AUDIT_NO_ERROR OR QT_INTERNAL_SBOM_AUDIT_NO_ERROR)
+            AND NOT QT_SBOM_NO_AUDIT_NO_ERROR)
         list(APPEND options AUDIT_NO_ERROR)
     endif()
 
-    if(QT_GENERATE_SOURCE_SBOM)
+    if(QT_GENERATE_SOURCE_SBOM AND NOT QT_SBOM_NO_GENERATE_SOURCE_SBOM)
         list(APPEND options GENERATE_SOURCE_SBOM)
     endif()
 
-    if(QT_LINT_SOURCE_SBOM)
+    if(QT_LINT_SOURCE_SBOM AND NOT QT_SBOM_NO_LINT_SOURCE_SBOM)
         list(APPEND options LINT_SOURCE_SBOM)
     endif()
 
-    if(QT_LINT_SOURCE_SBOM_NO_ERROR OR QT_INTERNAL_LINT_SOURCE_SBOM_NO_ERROR)
+    if((QT_LINT_SOURCE_SBOM_NO_ERROR OR QT_INTERNAL_LINT_SOURCE_SBOM_NO_ERROR)
+            AND NOT QT_SBOM_NO_LINT_SOURCE_SBOM_NO_ERROR)
         list(APPEND options LINT_SOURCE_SBOM_NO_ERROR)
     endif()
 
-    _qt_internal_sbom_setup_project_ops_generation(${options})
+    set(${out_var} "${options}" PARENT_SCOPE)
+endfunction()
+
+# Returns TRUE in out_var if the informational sbom messages should be shown.
+# QT_NO_SBOM_INFORMATIONAL_MESSAGES is the deprecated name of
+# QT_SBOM_NO_INFORMATIONAL_MESSAGES, kept for compatibility.
+function(_qt_internal_sbom_show_informational_messages out_var)
+    if(QT_SBOM_NO_INFORMATIONAL_MESSAGES OR QT_NO_SBOM_INFORMATIONAL_MESSAGES)
+        set(${out_var} FALSE PARENT_SCOPE)
+    else()
+        set(${out_var} TRUE PARENT_SCOPE)
+    endif()
+endfunction()
+
+# Force disables the sbom option in option_var, if its opt-out variable is enabled, e.g.
+# QT_GENERATE_SBOM is disabled if QT_SBOM_NO_GENERATE_SBOM is enabled.
+# The opt-out variable name is the option variable name with its QT_ or QT_SBOM_ prefix replaced
+# by QT_SBOM_NO_.
+function(_qt_internal_sbom_handle_option_opt_out option_var help_string)
+    string(REGEX REPLACE "^QT_(SBOM_)?" "QT_SBOM_NO_" opt_out_var "${option_var}")
+
+    if(NOT ${opt_out_var} OR NOT ${option_var})
+        return()
+    endif()
+
+    _qt_internal_sbom_show_informational_messages(show_messages)
+    if(show_messages)
+        message(STATUS "Disabling ${option_var} because ${opt_out_var} is enabled.")
+    endif()
+
+    set(${option_var} OFF CACHE BOOL "${help_string}" FORCE)
 endfunction()
 
 # Sets up SBOM generation and verification options.
@@ -735,13 +847,19 @@ function(_qt_internal_setup_sbom)
         unset(QT_SBOM_VERIFY_ALL)
     endif()
 
+    _qt_internal_sbom_handle_option_opt_out(QT_GENERATE_SBOM "${sbom_help_string}")
+    _qt_internal_sbom_handle_option_opt_out(QT_SBOM_GENERATE_SPDX_V2 "${spdx_v2_help_string}")
+    _qt_internal_sbom_handle_option_opt_out(QT_SBOM_GENERATE_CYDX_V1_6 "${cydx_help_string}")
+
+    _qt_internal_sbom_show_informational_messages(show_messages)
+
     # Various sanity checks.
 
     # Disable SPDX v2.3 JSON generation if tag:value generation is disabled.
     if(QT_GENERATE_SBOM
             AND QT_SBOM_GENERATE_SPDX_V2_JSON
             AND NOT QT_SBOM_GENERATE_SPDX_V2)
-        if(NOT QT_NO_SBOM_INFORMATIONAL_MESSAGES)
+        if(show_messages)
             message(STATUS
                 "Disabling SPDX v2.3 SBOM JSON generation because tag:value generation is "
                 "disabled and that is a requirement for JSON generation.")
@@ -756,7 +874,7 @@ function(_qt_internal_setup_sbom)
             AND NOT QT_SBOM_REQUIRE_GENERATE_CYDX_V1_6)
         _qt_internal_sbom_find_cydx_dependencies(OUT_VAR_DEPS_FOUND deps_found)
         if(NOT deps_found)
-            if(NOT QT_NO_SBOM_INFORMATIONAL_MESSAGES)
+            if(show_messages)
                 message(STATUS
                     "Disabling Cyclone DX SBOM generation because dependencies were not found, "
                     "and generation was not marked as required.")
@@ -770,7 +888,7 @@ function(_qt_internal_setup_sbom)
     if(QT_GENERATE_SBOM
             AND NOT QT_SBOM_GENERATE_SPDX_V2
             AND NOT QT_SBOM_GENERATE_CYDX_V1_6)
-        if(NOT QT_NO_SBOM_INFORMATIONAL_MESSAGES)
+        if(show_messages)
             message(STATUS
                 "Disabling SBOM generation because none of the supported formats were enabled.")
         endif()
@@ -1039,6 +1157,11 @@ macro(_qt_internal_get_sbom_add_target_common_options opt_args single_args multi
         NO_DEFAULT_QT_PACKAGE_VERSION
         NO_DEFAULT_QT_SUPPLIER
         NO_DEFAULT_PROJECT_CONTAINS_RELATIONSHIP
+        MIRROR_LICENSE_DECLARED_EXPRESSION
+        NO_MIRROR_LICENSE_DECLARED_EXPRESSION
+        NO_PROJECT_DEFAULT_LICENSE_CONCLUDED_EXPRESSION
+        NO_PROJECT_DEFAULT_LICENSE_DECLARED_EXPRESSION
+        NO_TARGET_LICENSE_EXPRESSION_FOR_FILES
         SBOM_INCOMPLETE_3RD_PARTY_DEPENDENCIES
         IS_QT_3RD_PARTY_HEADER_MODULE
         IS_EXTERNAL_SBOM_ENTITY
@@ -1064,6 +1187,10 @@ macro(_qt_internal_get_sbom_add_target_common_options opt_args single_args multi
         CPE_VENDOR
         CPE_PRODUCT
         LICENSE_EXPRESSION
+        LICENSE_CONCLUDED_EXPRESSION
+        LICENSE_DECLARED_EXPRESSION
+        BINARY_FILES_LICENSE_CONCLUDED_EXPRESSION
+        BINARY_FILES_LICENSE_DECLARED_EXPRESSION
         QT_LICENSE_ID
         DOWNLOAD_LOCATION
         ATTRIBUTION_ENTRY_INDEX
@@ -1267,11 +1394,43 @@ function(_qt_internal_sbom_add_target target)
     # AND the accumulated license expressions.
     set(license_expression "")
 
-    if(arg_LICENSE_EXPRESSION)
-        set(license_expression "${arg_LICENSE_EXPRESSION}")
+    _qt_internal_sbom_is_qt_entity_type("${sbom_entity_type}" is_qt_entity_type)
+    _qt_internal_sbom_is_third_party_or_system_entity_type("${sbom_entity_type}"
+        is_third_party_or_system_entity_type)
+
+    # The project wide defaults apply to project-built targets, so they are not applied
+    # to third party and system entities. Qt entities get their licenses from the qt entity type
+    # handling instead, so the defaults are ignored for them as well.
+    set(use_project_default_license_concluded_expression TRUE)
+    set(use_project_default_license_declared_expression TRUE)
+    if(is_qt_entity_type OR is_third_party_or_system_entity_type)
+        set(use_project_default_license_concluded_expression FALSE)
+        set(use_project_default_license_declared_expression FALSE)
+    endif()
+    if(arg_NO_PROJECT_DEFAULT_LICENSE_CONCLUDED_EXPRESSION)
+        set(use_project_default_license_concluded_expression FALSE)
+    endif()
+    if(arg_NO_PROJECT_DEFAULT_LICENSE_DECLARED_EXPRESSION)
+        set(use_project_default_license_declared_expression FALSE)
     endif()
 
-    if(arg___QT_INTERNAL_HANDLE_QT_ENTITY_TYPE_LICENSE)
+    if(arg_LICENSE_CONCLUDED_EXPRESSION)
+        set(license_expression "${arg_LICENSE_CONCLUDED_EXPRESSION}")
+    elseif(arg_LICENSE_EXPRESSION)
+        set(license_expression "${arg_LICENSE_EXPRESSION}")
+    elseif(use_project_default_license_concluded_expression)
+        get_cmake_property(project_default_license_concluded_expression
+            _qt_internal_sbom_default_target_license_concluded_expression)
+        if(project_default_license_concluded_expression)
+            set(license_expression "${project_default_license_concluded_expression}")
+        endif()
+    endif()
+
+    # An explicit LICENSE_CONCLUDED_EXPRESSION replaces other sources, which includes the
+    # qt sbom entity type default, QT_LICENSE_ID, etc.
+    # LICENSE_EXPRESSION is AND-ed with them instead, like it always did.
+    if(arg___QT_INTERNAL_HANDLE_QT_ENTITY_TYPE_LICENSE
+            AND NOT arg_LICENSE_CONCLUDED_EXPRESSION)
         _qt_internal_sbom_forward_sbom_add_target_options_modified(sbom_add_target_args)
         _qt_internal_sbom_handle_qt_entity_license_expression(${target} ${sbom_add_target_args}
             OUT_VAR qt_entity_license_expression)
@@ -1305,19 +1464,50 @@ function(_qt_internal_sbom_add_target target)
         list(APPEND project_package_options_cydx LICENSE_CONCLUDED "${license_expression}")
     endif()
 
-    if(license_expression AND
-            arg___QT_INTERNAL_HANDLE_QT_ENTITY_TYPE_LICENSE)
-        _qt_internal_sbom_forward_sbom_add_target_options_modified(sbom_add_target_args)
-        _qt_internal_sbom_handle_qt_entity_license_declared_expression(${target}
-            ${sbom_add_target_args}
-            LICENSE_CONCLUDED_EXPRESSION "${license_expression}"
-            OUT_VAR qt_entity_license_declared_expression)
-        if(qt_entity_license_declared_expression)
-            list(APPEND project_package_options_spdx
-                LICENSE_DECLARED "${qt_entity_license_declared_expression}")
-            list(APPEND project_package_options_cydx
-                LICENSE_DECLARED "${qt_entity_license_declared_expression}")
-        endif()
+    set(project_default_license_declared_expression "")
+    if(use_project_default_license_declared_expression)
+        get_cmake_property(project_default_license_declared_expression
+            _qt_internal_sbom_default_target_license_declared_expression)
+    endif()
+
+    # Mirror the concluded license expression to the declared license expression, when the project
+    # opt in is set, or if it's a qt entity.
+    # The project opt in does not apply to third party and system entities.
+    get_cmake_property(project_mirror_license_declared_expression
+        _qt_internal_sbom_mirror_target_license_declared_expression)
+
+    set(mirror_license_declared_expression FALSE)
+    if(project_mirror_license_declared_expression
+            AND NOT is_third_party_or_system_entity_type)
+        set(mirror_license_declared_expression TRUE)
+    endif()
+    if(is_qt_entity_type)
+        set(mirror_license_declared_expression TRUE)
+    endif()
+    if(arg_MIRROR_LICENSE_DECLARED_EXPRESSION)
+        set(mirror_license_declared_expression TRUE)
+    endif()
+    if(arg_NO_MIRROR_LICENSE_DECLARED_EXPRESSION)
+        set(mirror_license_declared_expression FALSE)
+    endif()
+
+    # An explicitly declared expression has priority over the project wide default, which in turn
+    # has priority over a mirrored value.
+    set(license_declared_expression "")
+
+    if(arg_LICENSE_DECLARED_EXPRESSION)
+        set(license_declared_expression "${arg_LICENSE_DECLARED_EXPRESSION}")
+    elseif(project_default_license_declared_expression)
+        set(license_declared_expression "${project_default_license_declared_expression}")
+    elseif(license_expression AND mirror_license_declared_expression)
+        set(license_declared_expression "${license_expression}")
+    endif()
+
+    if(license_declared_expression)
+        list(APPEND project_package_options_spdx
+            LICENSE_DECLARED "${license_declared_expression}")
+        list(APPEND project_package_options_cydx
+            LICENSE_DECLARED "${license_declared_expression}")
     endif()
 
     # Copyrights are additive, so we collect them from all sources that were found.
@@ -1683,9 +1873,33 @@ function(_qt_internal_sbom_add_target target)
         set(copyrights_option COPYRIGHTS "${copyrights}")
     endif()
 
+    # The file entries of the target inherit the license expressions of the target package, unless
+    # opted out.
     set(license_option "")
-    if(license_expression)
-        set(license_option LICENSE_EXPRESSION "${license_expression}")
+    if(NOT arg_NO_TARGET_LICENSE_EXPRESSION_FOR_FILES)
+        if(license_expression)
+            list(APPEND license_option LICENSE_CONCLUDED_EXPRESSION "${license_expression}")
+        endif()
+        if(license_declared_expression)
+            list(APPEND license_option
+                LICENSE_DECLARED_EXPRESSION "${license_declared_expression}")
+        endif()
+    endif()
+
+    # An explicit expression for the binary files wins over the package expression, as well as over
+    # the opt out.
+    set(binary_files_license_option "${license_option}")
+    if(arg_BINARY_FILES_LICENSE_CONCLUDED_EXPRESSION
+            OR arg_BINARY_FILES_LICENSE_DECLARED_EXPRESSION)
+        set(binary_files_license_option "")
+        if(arg_BINARY_FILES_LICENSE_CONCLUDED_EXPRESSION)
+            list(APPEND binary_files_license_option
+                LICENSE_CONCLUDED_EXPRESSION "${arg_BINARY_FILES_LICENSE_CONCLUDED_EXPRESSION}")
+        endif()
+        if(arg_BINARY_FILES_LICENSE_DECLARED_EXPRESSION)
+            list(APPEND binary_files_license_option
+                LICENSE_DECLARED_EXPRESSION "${arg_BINARY_FILES_LICENSE_DECLARED_EXPRESSION}")
+        endif()
     endif()
 
     if(QT_SBOM_GENERATE_SPDX_V2)
@@ -1697,7 +1911,7 @@ function(_qt_internal_sbom_add_target target)
             ${target_binary_multi_config_args}
             SPDX_ID "${package_spdx_id}"
             ${copyrights_option}
-            ${license_option}
+            ${binary_files_license_option}
         )
 
         _qt_internal_sbom_handle_target_custom_files("${target}"
@@ -2588,6 +2802,27 @@ function(_qt_internal_sbom_is_qt_entity_type sbom_type out_var)
     endif()
 
     set(${out_var} ${is_qt_entity_type} PARENT_SCOPE)
+endfunction()
+
+# Returns whether the given sbom type is considered to be a third party or system provided entity
+# type.
+function(_qt_internal_sbom_is_third_party_or_system_entity_type sbom_type out_var)
+    set(entity_types
+        QT_THIRD_PARTY_MODULE
+        QT_THIRD_PARTY_SOURCES
+        THIRD_PARTY_LIBRARY
+        THIRD_PARTY_LIBRARY_WITH_FILES
+        THIRD_PARTY_SOURCES
+        SYSTEM_LIBRARY
+        SYSTEM_BUILD_TOOL
+    )
+
+    set(is_third_party_or_system_entity_type FALSE)
+    if(sbom_type IN_LIST entity_types)
+        set(is_third_party_or_system_entity_type TRUE)
+    endif()
+
+    set(${out_var} ${is_third_party_or_system_entity_type} PARENT_SCOPE)
 endfunction()
 
 # Returns whether the given sbom type is considered to a Qt 3rd party entity type.

@@ -4,9 +4,9 @@
 #include <render/qohoswindowproxy.h>
 
 #include <QtCore/qcoreapplication.h>
+#include <QtCore/qharmonyjscontext.h>
 #include <QtCore/qset.h>
 #include <QtCore/private/qnapi_p.h>
-#include <qohosjsenv_p.h>
 #include <QtCore/qscopeguard.h>
 #include <QtGui/private/qohosimageconversions_p.h>
 #include <QtGui/qguiapplication.h>
@@ -22,10 +22,10 @@
 #include <qarkui/window_manager.h>
 #include <qohosdeviceinfo_p.h>
 #include <qohosdisplayinfo.h>
-#include <qohosenums.h>
 #include <qohosjsutils.h>
 #include <qohospixelmapconversions.h>
 #include <qohosplugincore.h>
+#include <qohosqpaenums.h>
 #include <qohossettings.h>
 #include <qohosutils.h>
 #include <render/qohosbatchingrequestshandler.h>
@@ -39,7 +39,7 @@ QT_BEGIN_NAMESPACE
 namespace
 {
 
-using QOhosPointerStyle = QtOhos::enums::ohos::multimodalInput::pointer::PointerStyle;
+using QOhosPointerStyle = QtOhosQpa::enums::ohos::multimodalInput::pointer::PointerStyle;
 
 QRect ohosWindowRectToQRect(const QNapi::Object &ohosWindowRect)
 {
@@ -210,7 +210,7 @@ std::optional<QEvent::Type> tryMapMouseEventActionToNonClientAreaEventType(::Inp
     case ::MOUSE_ACTION_AXIS_END:
         break;
     }
-    return {};
+    return std::nullopt;
 }
 
 std::optional<Qt::MouseButton> tryMapMouseEventButtonToQt(::Input_MouseEventButton button)
@@ -229,7 +229,7 @@ std::optional<Qt::MouseButton> tryMapMouseEventButtonToQt(::Input_MouseEventButt
     case ::MOUSE_BUTTON_NONE:
         break;
     }
-    return {};
+    return std::nullopt;
 }
 
 std::optional<QEvent::Type> tryMapTouchEventActionToNonClientAreaEventType(::Input_TouchEventAction action)
@@ -244,7 +244,7 @@ std::optional<QEvent::Type> tryMapTouchEventActionToNonClientAreaEventType(::Inp
     case ::TOUCH_ACTION_CANCEL:
         break;
     }
-    return {};
+    return std::nullopt;
 }
 
 template<typename EnumsContainer>
@@ -259,11 +259,26 @@ std::string mapEnumsToLogString(const EnumsContainer &enums)
     return output;
 }
 
+bool isAbilityTerminating(QNapi::Object ability)
+{
+    return ability.eval<QNapi::Boolean>("context.isTerminating()");
+}
+
+bool isJsWindowInFreeWindowMode(const QArkUi::JsWindowRef &jsWindowRef)
+{
+    try {
+        return jsWindowRef.eval<QNapi::Boolean>("isInFreeWindowMode()");
+    } catch (const Napi::Error &error) {
+        qOhosPrintfWarning("isInFreeWindowMode() failed (%s), assuming it is not", error.what());
+        return false;
+    }
+}
+
 bool isWindowClosingFromSystem(
     QNapi::Object jsWindow, WindowProxyType windowType, std::shared_ptr<QtOhos::QAbilityPeer> abilityPeer)
 {
     const bool boundToAbility = windowType != WindowProxyType::FloatWindow;
-    return QtOhos::JsWindowsTracker::isWindowClosing(jsWindow) || (boundToAbility && abilityPeer->isTerminating());
+    return QtOhos::JsWindowsTracker::isWindowClosing(jsWindow) || (boundToAbility && isAbilityTerminating(abilityPeer->qAbility()));
 }
 
 }
@@ -312,19 +327,37 @@ const QOhosWindowProxy::EventHandlerDescriptor QOhosWindowProxy::eventHandlerDes
 };
 
 QOhosWindowProxy::QOhosWindowProxy(
-    QOhosWindowProxyData windowProxyData)
-    : m_jsScopeData(
-        QtOhos::makeProxyWithJsThreadDeleter(
-            std::make_shared<JsScopeData>(
-                windowProxyData.windowProxyType,
-                std::move(windowProxyData.jsWindow),
-                std::move(windowProxyData.jsKeepAliveData),
-                std::move(windowProxyData.qAbilityPeer),
-                windowProxyData.owningQWindowRef)))
-    , m_windowProxyType(windowProxyData.windowProxyType)
-    , m_nodeXComponent(windowProxyData.nodeXComponent)
-    , m_qAbilityInstanceId(m_jsScopeData->qAbilityPeer->instanceId())
+    const std::function<void(QtOhos::JsState &, QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData>)> &makeWindowProxyDataInJsThread)
 {
+    auto jsThreadInitResult = QOhosJsThreadGateway::evalWithPromise<JsThreadInitResult>(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<JsThreadInitResult> evalPromise) {
+            auto sharedEvalPromise = QtOhos::moveToSharedPtr(std::move(evalPromise).makeChained(Q_FUNC_INFO));
+            makeWindowProxyDataInJsThread(
+                QtOhos::JsState::castFrom(jsState),
+                [sharedEvalPromise, this](QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData) {
+                    (*sharedEvalPromise)(initInJsThread(jsState, std::move(windowProxyData)));
+                });
+        },
+        Q_FUNC_INFO);
+    m_windowProxyType = jsThreadInitResult.windowProxyType;
+    m_subWindowMaximizeSupported = jsThreadInitResult.subWindowMaximizeSupported;
+    m_nodeXComponent = std::move(jsThreadInitResult.nodeXComponent);
+    m_qAbilityInstanceId = std::move(jsThreadInitResult.qAbilityInstanceId);
+    m_abilityObjectRef = std::move(jsThreadInitResult.abilityObjectRef);
+    m_jsWindowObjectRef = std::move(jsThreadInitResult.jsWindowObjectRef);
+    m_jsWindowRegistrationHandle = std::move(jsThreadInitResult.jsWindowRegistrationHandle);
+}
+
+QOhosWindowProxy::JsThreadInitResult QOhosWindowProxy::initInJsThread(
+    QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData)
+{
+    *m_jsScopeData = JsScopeData(
+        windowProxyData.windowProxyType,
+        std::move(windowProxyData.jsWindow),
+        std::move(windowProxyData.jsKeepAliveData),
+        std::move(windowProxyData.qAbilityPeer),
+        windowProxyData.owningQWindowRef);
+
     std::vector<std::shared_ptr<void>> eventListenersHandles;
     for (const auto &eventHandlerDescriptor : eventHandlerDescriptors) {
         eventListenersHandles.push_back(
@@ -333,6 +366,17 @@ QOhosWindowProxy::QOhosWindowProxy(
                 eventHandlerDescriptor.eventHandlerFlags));
     }
     m_jsScopeData->m_eventListenersHandle = QtOhos::moveToSharedPtr(std::move(eventListenersHandles));
+
+    auto &jsContext = QHarmonyJsContext::fromEnv(jsState.env());
+    return JsThreadInitResult {
+        .windowProxyType = windowProxyData.windowProxyType,
+        .subWindowMaximizeSupported = windowProxyData.subWindowMaximizeSupported,
+        .nodeXComponent = std::move(windowProxyData.nodeXComponent),
+        .qAbilityInstanceId = m_jsScopeData->jsWindowRef->owningQAbilityInstanceId(),
+        .abilityObjectRef = QHarmonyJsObjectRef::fromValue(jsContext, m_jsScopeData->qAbilityPeer->qAbility()),
+        .jsWindowObjectRef = QHarmonyJsObjectRef::fromValue(jsContext, m_jsScopeData->jsWindowRef->jsObject()),
+        .jsWindowRegistrationHandle = QOhosJsWindowRegistry::instance(jsState).registerJsWindow(m_jsScopeData->jsWindowRef),
+    };
 }
 
 QOhosWindowProxy::~QOhosWindowProxy()
@@ -342,14 +386,15 @@ QOhosWindowProxy::~QOhosWindowProxy()
     // still in consistent state. While destroying the m_jsScopeData we
     // call Window::destroyWindow(), which makes the JS object unusable
     // (trying to unregister something on it will throw).
+    // The registry entry goes first so lookups never return a window being torn down.
+    m_jsWindowRegistrationHandle.reset();
     m_subWindowCloseRegistrationHandle.reset();
-    m_jsScopeData.reset();
 }
 
 void QOhosWindowProxy::removeStartingWindow()
 {
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -362,7 +407,9 @@ void QOhosWindowProxy::removeStartingWindow()
             }
             auto promise = optQUiAbilityPeer->windowStage().evalToPromiseOrRejectOnThrow(
                 "removeStartingWindow()");
-            promise.onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+            promise
+                .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+                .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
 }
@@ -373,8 +420,8 @@ void QOhosWindowProxy::moveWindowToGlobalOrGlobalDisplay(
     auto displayIdValue = optMoveToTargetDisplay.value_or(QOhosDisplayInfo::JsDisplayId(-1)).value();
     qOhosPrintfDebug("%s: %d,%d,%f", Q_FUNC_INFO, point.x(), point.y(), displayIdValue);
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -434,7 +481,9 @@ void QOhosWindowProxy::moveWindowToGlobalOrGlobalDisplay(
                     "moveWindowToGlobalDisplay(*)", {point.x(), point.y()});
             }
 
-            promise.onFinally(std::move(taskPromise));
+            promise
+                .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+                .onFinally(std::move(taskPromise));
         });
 }
 
@@ -442,8 +491,8 @@ void QOhosWindowProxy::setSize(const QSize &size)
 {
     qOhosPrintfDebug("%s: %d,%d", Q_FUNC_INFO, size.width(), size.height());
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -458,7 +507,9 @@ void QOhosWindowProxy::setSize(const QSize &size)
 
             auto promise = m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow(
                 "resizeAsync(*)", {size.width(), size.height()});
-            promise.onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+            promise
+                .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+                .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
 }
@@ -467,7 +518,7 @@ void QOhosWindowProxy::setWindowBackgroundColor(const QColor &color)
 {
     qCDebug(QtForOhos) << Q_FUNC_INFO << color;
 
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
         if (m_jsScopeData->isWindowClosing())
             return;
         m_jsScopeData->jsWindowRef->eval("setWindowBackgroundColor(*)", {color.name(QColor::HexArgb).toStdString()});
@@ -489,7 +540,7 @@ void QOhosWindowProxy::setCustomCursor(const QImage &customCursorImage, const QP
     }
 
     auto convertedImage = customCursorImage.convertToFormat(QImage::Format_RGBA8888);
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -520,7 +571,7 @@ void QOhosWindowProxy::setCustomCursor(const QImage &customCursorImage, const QP
 
 void QOhosWindowProxy::setPointerStyleSync(const QCursor &cursor)
 {
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &jsState) {
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &jsState) {
         if (m_jsScopeData->isWindowClosing())
             return;
         auto windowId = m_jsScopeData->jsWindowRef->jsObject().get<QNapi::Number>("getWindowProperties().id");
@@ -534,8 +585,8 @@ void QOhosWindowProxy::setPointerStyleSync(const QCursor &cursor)
 
 QArkUi::WindowProperties QOhosWindowProxy::getWindowProperties() const
 {
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &) {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &) {
             if (m_jsScopeData->isWindowClosing())
                 return QArkUi::WindowProperties {};
             return getWindowPropertiesFromJsWindow(m_jsScopeData->jsWindowRef->jsObject());
@@ -547,7 +598,7 @@ void QOhosWindowProxy::setWindowCallbackReceiver(std::unique_ptr<WindowCallbacks
 {
     auto sharedWindowCallbackReceiver = std::shared_ptr<WindowCallbacks>(std::move(callbackReceiver));
 
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
         m_jsScopeData->windowCallbackReceiver = QtOhos::moveToSharedPtr(WindowCallbacks {
             .onWindowEvent = makeQtThreadWindowCallbackDelegate(&WindowCallbacks::onWindowEvent, sharedWindowCallbackReceiver),
             .onWindowStatusChange = makeQtThreadWindowCallbackDelegate(&WindowCallbacks::onWindowStatusChange, sharedWindowCallbackReceiver),
@@ -578,8 +629,8 @@ void QOhosWindowProxy::setNonClientAreaMouseWindowCallbackReceiver(
                 (*qtConsumer)(std::move(batch));
         });
 
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
-        m_jsScopeData->nonClientAreaMouseEventConsumer = std::move(jsConsumer);
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
+        m_jsScopeData->nonClientAreaEventsDispatcher->mouseEventsConsumer = std::move(jsConsumer);
     },
     Q_FUNC_INFO);
 
@@ -600,8 +651,8 @@ void QOhosWindowProxy::setNonClientAreaTouchWindowCallbackReceiver(
                 (*qtConsumer)(std::move(batch));
         });
 
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
-        m_jsScopeData->nonClientAreaTouchEventConsumer = std::move(jsConsumer);
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
+        m_jsScopeData->nonClientAreaEventsDispatcher->touchEventsConsumer = std::move(jsConsumer);
     },
     Q_FUNC_INFO);
 
@@ -613,16 +664,23 @@ bool QOhosWindowProxy::qtIsMainWindow() const
     return m_windowProxyType == WindowProxyType::MainWindow;
 }
 
+bool QOhosWindowProxy::isSubWindowMaximizeSupported() const
+{
+    return m_subWindowMaximizeSupported;
+}
+
 void QOhosWindowProxy::raiseToAppTop()
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
         }
         auto promise = m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("raiseToAppTop()");
-        promise.onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+        promise
+            .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+            .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
     },
     Q_FUNC_INFO);
 }
@@ -630,7 +688,7 @@ void QOhosWindowProxy::raiseToAppTop()
 void QOhosWindowProxy::showWindow(const ShowWindowOptions &options)
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -647,7 +705,9 @@ void QOhosWindowProxy::showWindow(const ShowWindowOptions &options)
             showWindowArgs.push_back(QNapi::makeObject(jsState.env(), jsOptionsProps));
 
         auto promise = m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("showWindow(*)", showWindowArgs);
-        promise.onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+        promise
+            .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+            .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
     },
     Q_FUNC_INFO);
 }
@@ -655,7 +715,7 @@ void QOhosWindowProxy::showWindow(const ShowWindowOptions &options)
 void QOhosWindowProxy::recover()
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -671,12 +731,14 @@ void QOhosWindowProxy::recover()
 void QOhosWindowProxy::restore()
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
         }
-        m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("restore()").onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+        m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("restore()")
+        .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+        .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
     },
     Q_FUNC_INFO);
 }
@@ -684,36 +746,55 @@ void QOhosWindowProxy::restore()
 void QOhosWindowProxy::minimize()
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
         }
-        m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("minimize()").onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+        m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("minimize()")
+        .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
+        .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
     },
     Q_FUNC_INFO);
 }
 
-void QOhosWindowProxy::maximize(MaximizePresentation maximizePresentation)
+bool QOhosWindowProxy::tryMaximize(MaximizePresentation maximizePresentation)
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
 
-    if (!qtIsMainWindow()) {
-        qCWarning(QtForOhos(), "%s: Maximize is currently supported only on main windows", Q_FUNC_INFO);
-        return;
+    if (m_windowProxyType != WindowProxyType::MainWindow && m_windowProxyType != WindowProxyType::SubWindow) {
+        qCWarning(QtForOhos(), "%s: Maximize is currently supported only on main and sub windows", Q_FUNC_INFO);
+        return false;
     }
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<bool>(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<bool> evalPromise) {
             if (m_jsScopeData->isWindowClosing()) {
-                taskPromise();
+                evalPromise(false);
                 return;
             }
 
+            if (m_windowProxyType == WindowProxyType::SubWindow
+                && !isJsWindowInFreeWindowMode(*m_jsScopeData->jsWindowRef)) {
+                qOhosPrintfWarning(
+                    "%s: maximize request ignored: the sub window is not in free window mode",
+                    Q_FUNC_INFO);
+                evalPromise(false);
+                return;
+            }
+
+            auto thenCatchPromises = std::move(evalPromise).makeThenCatchBranches(Q_FUNC_INFO);
             m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow(
                 "maximize(*)", {jsState.mapOhosEnumToJs(maximizePresentation)})
-            .onCatch(QtOhos::makeErrorLoggingJsCallback("maximize()"))
-            .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
+            .onThen(
+                [thenPromise = std::move(thenCatchPromises.first)](const QtOhos::CallbackInfo &) {
+                    thenPromise(true);
+                })
+            .onCatch(
+                [catchPromise = std::move(thenCatchPromises.second)](const QtOhos::CallbackInfo &cbInfo) {
+                    QtOhos::logJsCallbackError(cbInfo, "Got error from maximize()");
+                    catchPromise(false);
+                });
         },
         Q_FUNC_INFO);
 }
@@ -721,8 +802,8 @@ void QOhosWindowProxy::maximize(MaximizePresentation maximizePresentation)
 void QOhosWindowProxy::setWindowLayoutFullScreen(bool isLayoutFullScreen)
 {
     qCDebug(QtForOhos, "%s: %s", Q_FUNC_INFO, isLayoutFullScreen ? "true" : "false");
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -738,8 +819,8 @@ void QOhosWindowProxy::setWindowLayoutFullScreen(bool isLayoutFullScreen)
 void QOhosWindowProxy::setWindowSystemBarEnable(const QStringList &names)
 {
     qCDebug(QtForOhos) << Q_FUNC_INFO << names;
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -757,7 +838,7 @@ void QOhosWindowProxy::showAbility()
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
 
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -774,7 +855,7 @@ bool QOhosWindowProxy::tryHideAbility()
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
 
-    return QtOhos::evalInJsThreadWithPromise<bool>([&](QtOhos::JsState &, QOhosTaskPromise<bool> evalPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<bool>([&](QOhosJsState &, QOhosTaskPromise<bool> evalPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             evalPromise(false);
             return;
@@ -797,8 +878,8 @@ bool QOhosWindowProxy::tryHideAbility()
 
 bool QOhosWindowProxy::getImmersiveModeEnabledState()
 {
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &) {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &) {
             if (m_jsScopeData->isWindowClosing())
                 return false;
             return m_jsScopeData->jsWindowRef->eval<QNapi::Boolean>("getImmersiveModeEnabledState()").Value();
@@ -810,7 +891,7 @@ void QOhosWindowProxy::setWindowPrivacyMode(bool privacyMode)
 {
     qCDebug(QtForOhos, "%s: %s", Q_FUNC_INFO, privacyMode ? "true" : "false");
 
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -826,7 +907,7 @@ void QOhosWindowProxy::setWindowPrivacyMode(bool privacyMode)
 void QOhosWindowProxy::setWindowFocusable(bool focusable)
 {
     qCDebug(QtForOhos, "%s: %s", Q_FUNC_INFO, focusable ? "true" : "false");
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -842,7 +923,7 @@ void QOhosWindowProxy::setWindowFocusable(bool focusable)
 void QOhosWindowProxy::setWindowTouchable(bool touchable)
 {
     qCDebug(QtForOhos, "%s: %s", Q_FUNC_INFO, touchable ? "true" : "false");
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -860,8 +941,8 @@ void QOhosWindowProxy::setWindowLimits(const QSize &minSize, const QSize &maxSiz
     qCDebug(
         QtForOhos, "%s: (%d x %d)-(%d x %d)", Q_FUNC_INFO, minSize.width(), minSize.height(),
         maxSize.width(), maxSize.height());
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -891,8 +972,8 @@ void QOhosWindowProxy::setWindowLimits(const QSize &minSize, const QSize &maxSiz
 QOhosWindowProxy::WindowLimits QOhosWindowProxy::getWindowLimits() const
 {
     qCDebug(QtForOhos, "%s", Q_FUNC_INFO);
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &) {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &) {
             if (m_jsScopeData->isWindowClosing())
                 return WindowLimits {};
             auto windowLimitsObject = m_jsScopeData->jsWindowRef->eval<QNapi::Object>("getWindowLimits()");
@@ -909,8 +990,8 @@ QOhosWindowProxy::WindowLimits QOhosWindowProxy::getWindowLimits() const
 QOhosWindowProxy::AvoidArea QOhosWindowProxy::getWindowAvoidArea(AvoidAreaType avoidAreaType) const
 {
     qCDebug(QtForOhos, "%s: %d", Q_FUNC_INFO, avoidAreaType);
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &jsState) {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &jsState) {
             if (m_jsScopeData->isWindowClosing())
                 return AvoidArea {};
             auto avoidAreaObject = m_jsScopeData->jsWindowRef->eval<QNapi::Object>(
@@ -942,7 +1023,7 @@ void QOhosWindowProxy::setWindowMask(
         return;
     }
 
-    QtOhos::invokeInJsThreadAndWaitForContinue([&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue([&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
         if (m_jsScopeData->isWindowClosing()) {
             taskPromise();
             return;
@@ -984,8 +1065,8 @@ void QOhosWindowProxy::setSubWindowModalDisabled()
     if (qtIsMainWindow())
         return;
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1009,8 +1090,8 @@ void QOhosWindowProxy::setSubWindowModalEnabled(ModalityType modalityType)
         return;
     }
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1025,14 +1106,15 @@ void QOhosWindowProxy::setSubWindowModalEnabled(ModalityType modalityType)
 
 void QOhosWindowProxy::setTitle(const QString &title)
 {
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
             }
 
             m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("setWindowTitle(*)", {title.toStdString()})
+            .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
             .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
@@ -1048,8 +1130,8 @@ void QOhosWindowProxy::setWindowTitleButtonVisible(bool maximizeVisible, bool mi
     if (!qtIsMainWindow())
         return;
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &jsState) {
+    QOhosJsThreadGateway::runAndWait(
+        [&](QOhosJsState &jsState) {
             if (m_jsScopeData->isWindowClosing())
                 return;
 
@@ -1077,14 +1159,15 @@ void QOhosWindowProxy::setWindowTopmost(bool topmost)
 
     qOhosPrintfDebug("%s: topMost: %s", Q_FUNC_INFO, topmost ? "true" : "false");
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
             }
 
             m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("setWindowTopmost(*)", {topmost})
+                .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
                 .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
@@ -1092,7 +1175,7 @@ void QOhosWindowProxy::setWindowTopmost(bool topmost)
 
 void QOhosWindowProxy::setWindowDecorVisible(bool visible)
 {
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
         if (m_jsScopeData->isWindowClosing())
             return;
 
@@ -1108,7 +1191,7 @@ void QOhosWindowProxy::setWindowTitleMoveEnabled(bool enabled)
         return;
     }
 
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
         if (m_jsScopeData->isWindowClosing())
             return;
 
@@ -1127,7 +1210,7 @@ void QOhosWindowProxy::setWindowShadowRadius(double radius)
     if (qtIsMainWindow())
         return;
 
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &) {
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &) {
         m_jsScopeData->jsWindowRef->eval("setWindowShadowRadius(*)", {radius});
     },
     Q_FUNC_INFO);
@@ -1138,9 +1221,10 @@ void QOhosWindowProxy::setWindowCornerRadius(double radius)
     if (qtIsMainWindow())
         return;
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("setWindowCornerRadius(*)", {radius})
+            .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
             .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
@@ -1148,8 +1232,8 @@ void QOhosWindowProxy::setWindowCornerRadius(double radius)
 
 bool QOhosWindowProxy::isWindowRectAutoSave() const
 {
-    return QtOhos::evalInJsThreadWithPromise<bool>(
-        [&](QtOhos::JsState &, QOhosTaskPromise<bool> evalPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<bool>(
+        [&](QOhosJsState &, QOhosTaskPromise<bool> evalPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 evalPromise(false);
                 return;
@@ -1182,8 +1266,8 @@ void QOhosWindowProxy::setFollowParentMultiScreenPolicy(bool enabled)
     if (qtIsMainWindow())
         return;
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1199,8 +1283,8 @@ void QOhosWindowProxy::setWindowKeepScreenOn(bool keepScreenOn)
 {
     qCDebug(QtForOhos, "%s: %s", Q_FUNC_INFO, QtOhos::mapBoolToTrueFalseStr(keepScreenOn));
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1217,14 +1301,9 @@ void QOhosWindowProxy::setSupportedWindowModes(const std::set<SupportWindowMode>
 {
     qCDebug(QtForOhos, "%s: %s", Q_FUNC_INFO, mapEnumsToLogString(supportedWindowModes).c_str());
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
-                taskPromise();
-                return;
-            }
-            auto qUiAbilityPeer = QtOhos::QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(m_jsScopeData->qAbilityPeer);
-            if (!qUiAbilityPeer) {
                 taskPromise();
                 return;
             }
@@ -1235,7 +1314,22 @@ void QOhosWindowProxy::setSupportedWindowModes(const std::set<SupportWindowMode>
                     return jsState.mapOhosEnumToJs(mode);
                 });
 
-            qUiAbilityPeer->windowStage().evalToPromiseOrRejectOnThrow("setSupportedWindowModes(*)", {jsSupportedWindowModes})
+            QNapi::Promise evalPromise;
+            if (m_windowProxyType != WindowProxyType::MainWindow) {
+                evalPromise = m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow(
+                    "setSupportedWindowModes(*)", {jsSupportedWindowModes});
+            } else if (auto qUiAbilityPeer = QtOhos::QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(
+                           m_jsScopeData->qAbilityPeer)) {
+                evalPromise = qUiAbilityPeer->windowStage().evalToPromiseOrRejectOnThrow(
+                    "setSupportedWindowModes(*)", {jsSupportedWindowModes});
+            } else {
+                qOhosPrintfWarning(
+                    "%s: ability has no window stage, supported window modes not applied",
+                    Q_FUNC_INFO);
+                evalPromise = QtOhos::makeResolvedPromise(Napi::Env(jsState.env()).Undefined());
+            }
+
+            evalPromise
                 .onCatch(QtOhos::makeErrorLoggingJsCallback("setSupportedWindowModes()"))
                 .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
@@ -1246,8 +1340,8 @@ void QOhosWindowProxy::setWindowRectAutoSave(bool enabled)
 {
     constexpr bool isSaveBySpecifiedFlag = true;
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1282,8 +1376,8 @@ std::shared_ptr<void> QOhosWindowProxy::registerSubWindowCloseHandler(
     std::function<void()> handler, bool handlerReturnValue)
 {
     auto sharedHandler = QtOhos::moveToSharedPtr(std::move(handler));
-    auto jsWindowRegistrationHandle = QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &jsState) {
+    auto jsWindowRegistrationHandle = QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &jsState) {
             return QtOhos::makeProxyWithJsThreadDeleter(
                 m_jsScopeData->registerSubWindowCloseHandler(
                     jsState,
@@ -1306,48 +1400,31 @@ std::shared_ptr<void> QOhosWindowProxy::registerSubWindowCloseHandler(
 std::shared_ptr<QOhosWindowProxy>
 QOhosWindowProxy::createForExistingMainWindow(const ExistingMainWindowCreateInfo &createInfo)
 {
-    return QtOhos::evalInJsThreadWithPromise<std::shared_ptr<QOhosWindowProxy>>(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<std::shared_ptr<QOhosWindowProxy>> evalPromise) {
-            auto sharedEvalPromise = QtOhos::moveToSharedPtr(std::move(evalPromise).makeChained(Q_FUNC_INFO));
-            makeWindowProxyDataForExistingMainWindowInJsThread(
-                jsState,
-                createInfo,
-                [sharedEvalPromise](QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData) {
-                    (*sharedEvalPromise)(QOhosWindowProxy::create(jsState, std::move(windowProxyData)));
-                });
-        },
-        Q_FUNC_INFO);
+    return std::shared_ptr<QOhosWindowProxy>(
+        new QOhosWindowProxy(
+            [&](QtOhos::JsState &jsState, QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData> windowProxyDataConsumer) {
+                makeWindowProxyDataForExistingMainWindowInJsThread(jsState, createInfo, std::move(windowProxyDataConsumer));
+            }));
 }
 
 std::shared_ptr<QOhosWindowProxy>
 QOhosWindowProxy::createFloatWindow(const FloatWindowCreateInfo &createInfo)
 {
-    return QtOhos::evalInJsThreadWithPromise<std::shared_ptr<QOhosWindowProxy>>(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<std::shared_ptr<QOhosWindowProxy>> evalPromise) {
-            auto sharedEvalPromise = QtOhos::moveToSharedPtr(std::move(evalPromise).makeChained(Q_FUNC_INFO));
-            makeWindowProxyDataForFloatWindowInJsThread(
-                jsState, createInfo,
-                [sharedEvalPromise](QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData) {
-                    (*sharedEvalPromise)(QOhosWindowProxy::create(jsState, std::move(windowProxyData)));
-                });
-        },
-        Q_FUNC_INFO);
+    return std::shared_ptr<QOhosWindowProxy>(
+        new QOhosWindowProxy(
+            [&](QtOhos::JsState &jsState, QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData> windowProxyDataConsumer) {
+                makeWindowProxyDataForFloatWindowInJsThread(jsState, createInfo, std::move(windowProxyDataConsumer));
+            }));
 }
 
 std::shared_ptr<QOhosWindowProxy>
 QOhosWindowProxy::createMainWindow(const MainWindowCreateInfo &createInfo)
 {
-    return QtOhos::evalInJsThreadWithPromise<std::shared_ptr<QOhosWindowProxy>>(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<std::shared_ptr<QOhosWindowProxy>> evalPromise) {
-            auto sharedEvalPromise = QtOhos::moveToSharedPtr(std::move(evalPromise).makeChained(Q_FUNC_INFO));
-            makeWindowProxyDataForMainWindowInJsThread(
-                jsState,
-                createInfo,
-                [sharedEvalPromise](QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData) {
-                    (*sharedEvalPromise)(QOhosWindowProxy::create(jsState, std::move(windowProxyData)));
-                });
-        },
-        Q_FUNC_INFO);
+    return std::shared_ptr<QOhosWindowProxy>(
+        new QOhosWindowProxy(
+            [&](QtOhos::JsState &jsState, QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData> windowProxyDataConsumer) {
+                makeWindowProxyDataForMainWindowInJsThread(jsState, createInfo, std::move(windowProxyDataConsumer));
+            }));
 }
 
 std::shared_ptr<QXComponentNode> QOhosWindowProxy::nodeXComponent() const
@@ -1360,30 +1437,44 @@ std::string QOhosWindowProxy::qAbilityInstanceId() const
     return m_qAbilityInstanceId;
 }
 
+QHarmonyJsObjectRef QOhosWindowProxy::abilityObjectRef() const
+{
+    return m_abilityObjectRef;
+}
+
+QHarmonyJsObjectRef QOhosWindowProxy::jsWindowObjectRef() const
+{
+    return m_jsWindowObjectRef;
+}
+
 std::shared_ptr<QOhosWindowProxy>
 QOhosWindowProxy::createSubWindow(const SubWindowCreateInfo &createInfo)
 {
-    return QtOhos::evalInJsThreadWithPromise<std::shared_ptr<QOhosWindowProxy>>(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<std::shared_ptr<QOhosWindowProxy>> evalPromise) {
-            auto sharedEvalPromise = QtOhos::moveToSharedPtr(std::move(evalPromise).makeChained(Q_FUNC_INFO));
-            auto proxyDataConsumer =
-                [sharedEvalPromise](QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData) {
-                    (*sharedEvalPromise)(QOhosWindowProxy::create(jsState, std::move(windowProxyData)));
-                };
-            // HACK - calling createSubWindow from window may throw while the context is termination
-            // This is only a problem because we currenlty do not properly handle main window closing
-            // Remove this hacky branch after QTFOROH-1080 issues are resolved.
-            if (m_jsScopeData->isWindowClosing()) {
-                makeWindowProxyDataForSubWindowInJsThread(
-                    jsState, createInfo, std::move(proxyDataConsumer));
-            } else {
-                makeWindowProxyDataForSubWindowInJsThread(
-                    jsState, m_jsScopeData->jsWindowRef->jsObject(), createInfo,
-                    std::move(proxyDataConsumer));
-            }
-        },
-        Q_FUNC_INFO);
+    return std::shared_ptr<QOhosWindowProxy>(
+        new QOhosWindowProxy(
+            [&](QtOhos::JsState &jsState, QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData> windowProxyDataConsumer) {
+                // HACK - outside free window mode, the platform shows a maximize button that does
+                // not work, although maximizeSupported is documented to have no effect there
+                auto subWindowCreateInfo = createInfo;
+                subWindowCreateInfo.maximizeSupported = createInfo.maximizeSupported
+                    && !m_jsScopeData->isWindowClosing()
+                    && isJsWindowInFreeWindowMode(*m_jsScopeData->jsWindowRef);
+
+                // HACK - calling createSubWindow from window may throw while the context is termination
+                // This is only a problem because we currenlty do not properly handle main window closing
+                // Remove this hacky branch after QTFOROH-1080 issues are resolved.
+                if (m_jsScopeData->isWindowClosing()) {
+                    makeWindowProxyDataForSubWindowInJsThread(
+                        jsState, subWindowCreateInfo, std::move(windowProxyDataConsumer));
+                } else {
+                    makeWindowProxyDataForSubWindowInJsThread(
+                        jsState, m_jsScopeData->jsWindowRef->jsObject(), subWindowCreateInfo,
+                        std::move(windowProxyDataConsumer));
+                }
+            }));
 }
+
+QOhosWindowProxy::JsScopeData::JsScopeData() = default;
 
 QOhosWindowProxy::JsScopeData::JsScopeData(
     WindowProxyType windowProxyType, QNapi::Reference<QNapi::Object> jsWindow,
@@ -1395,17 +1486,18 @@ QOhosWindowProxy::JsScopeData::JsScopeData(
     , windowDestroyedFromSystem(false)
     , optKeepAliveData(optKeepAliveData)
     , qAbilityPeer(qAbilityPeer)
+    , nonClientAreaEventsDispatcher(std::make_shared<NonClientAreaEventsDispatcher>())
     , m_windowFrameMouseFilterHandle(
         QArkUi::registerMouseEventsConsumer(
             getWindowPropertiesFromJsWindow(jsWindow.Value()).id,
-            [this](const QArkUi::MouseEvent &event) {
-                onMouseEventFromArkUi(event);
+            [dispatcher = nonClientAreaEventsDispatcher](const QArkUi::MouseEvent &event) {
+                dispatcher->onMouseEventFromArkUi(event);
             }))
     , m_windowFrameTouchFilterHandle(
         QArkUi::registerTouchEventsConsumer(
             getWindowPropertiesFromJsWindow(jsWindow.Value()).id,
-            [this](const QArkUi::TouchEvent &event) {
-                onTouchEventFromArkUi(event);
+            [dispatcher = nonClientAreaEventsDispatcher](const QArkUi::TouchEvent &event) {
+                dispatcher->onTouchEventFromArkUi(event);
             }))
     , jsWindowRef(
         std::make_shared<QArkUi::JsWindowRef>(
@@ -1418,26 +1510,28 @@ QOhosWindowProxy::JsScopeData::JsScopeData(
 
 QOhosWindowProxy::JsScopeData::~JsScopeData()
 {
-    if (isWindowClosingFromSystem(jsWindowRef->jsObject(), windowProxyType, qAbilityPeer)) {
-        windowDestroyedFromSystem = true;
-        return;
-    }
+    if (jsWindowRef) {
+        if (isWindowClosingFromSystem(jsWindowRef->jsObject(), windowProxyType, qAbilityPeer)) {
+            windowDestroyedFromSystem = true;
+            return;
+        }
 
-    QtOhos::JsWindowsTracker::tagWindowAsClosing(jsWindowRef->jsObject(), "QOhosWindowProxy::JsScopeData destructor");
+        QtOhos::JsWindowsTracker::tagWindowAsClosing(jsWindowRef->jsObject(), "QOhosWindowProxy::JsScopeData destructor");
 
-    if (windowProxyType == WindowProxyType::MainWindow) {
-        // NOTE - Set the windowDestroyedFromSystem flag here early
-        // to avoid callbacks being invoked directly as a result of
-        // calling terminate
-        windowDestroyedFromSystem = true;
-        qOhosPrintfWarning(
-            "Attempting to terminate qAbility with instance id: %s",
-            qAbilityPeer->instanceId().c_str());
-        qAbilityPeer->qAbility().eval("context.terminateSelf()");
-    } else if (!windowDestroyedFromSystem) {
-        // FIXME - destroyWindow usually does and returns nothing
-        // once the actual implementation is provided wait for the proomise that this function should return
-        jsWindowRef->eval("destroyWindow()");
+        if (windowProxyType == WindowProxyType::MainWindow) {
+            // NOTE - Set the windowDestroyedFromSystem flag here early
+            // to avoid callbacks being invoked directly as a result of
+            // calling terminate
+            windowDestroyedFromSystem = true;
+            qOhosPrintfWarning(
+                "Attempting to terminate qAbility with instance id: %s",
+                jsWindowRef->owningQAbilityInstanceId().c_str());
+            qAbilityPeer->qAbility().eval("context.terminateSelf()");
+        } else if (!windowDestroyedFromSystem) {
+            // FIXME - destroyWindow usually does and returns nothing
+            // once the actual implementation is provided wait for the proomise that this function should return
+            jsWindowRef->eval("destroyWindow()");
+        }
     }
 }
 
@@ -1508,7 +1602,7 @@ std::shared_ptr<void> QOhosWindowProxy::JsScopeData::registerEventListener(
 }
 
 std::shared_ptr<void> QOhosWindowProxy::JsScopeData::registerSubWindowCloseHandler(
-    QtOhos::JsState &, std::function<bool()> handler)
+    QOhosJsState &, std::function<bool()> handler)
 {
     auto weakSelf = QtOhos::makeWeakPtr(shared_from_this());
     return registerQOhosOnOffMethodsBasedEventHandler(
@@ -1629,9 +1723,9 @@ bool QOhosWindowProxy::JsScopeData::isWindowClosing() const
     return isWindowClosingFromSystem(jsWindowRef->jsObject(), windowProxyType, qAbilityPeer);
 }
 
-void QOhosWindowProxy::JsScopeData::onMouseEventFromArkUi(const QArkUi::MouseEvent &event)
+void QOhosWindowProxy::JsScopeData::NonClientAreaEventsDispatcher::onMouseEventFromArkUi(const QArkUi::MouseEvent &event) const
 {
-    if (nonClientAreaMouseEventConsumer == nullptr)
+    if (mouseEventsConsumer == nullptr)
         return;
 
     auto optAction = tryMapMouseEventActionToNonClientAreaEventType(event.action);
@@ -1660,12 +1754,12 @@ void QOhosWindowProxy::JsScopeData::onMouseEventFromArkUi(const QArkUi::MouseEve
         .globalPosition = event.globalPosition,
     };
 
-    nonClientAreaMouseEventConsumer(nonClientAreaMouseEvent);
+    mouseEventsConsumer(nonClientAreaMouseEvent);
 }
 
-void QOhosWindowProxy::JsScopeData::onTouchEventFromArkUi(const QArkUi::TouchEvent &event)
+void QOhosWindowProxy::JsScopeData::NonClientAreaEventsDispatcher::onTouchEventFromArkUi(const QArkUi::TouchEvent &event) const
 {
-    if (nonClientAreaTouchEventConsumer == nullptr)
+    if (touchEventsConsumer == nullptr)
         return;
 
     auto optAction = tryMapTouchEventActionToNonClientAreaEventType(event.action);
@@ -1694,13 +1788,13 @@ void QOhosWindowProxy::JsScopeData::onTouchEventFromArkUi(const QArkUi::TouchEve
         .globalPosition = event.globalPosition,
     };
 
-    nonClientAreaTouchEventConsumer(nonClientAreaTouchEvent);
+    touchEventsConsumer(nonClientAreaTouchEvent);
 }
 
 QPixmap QOhosWindowProxy::snapshot() const
 {
-    return QtOhos::evalInJsThreadWithPromise<QPixmap>(
-        [&](QtOhos::JsState &, QOhosTaskPromise<QPixmap> evalPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<QPixmap>(
+        [&](QOhosJsState &, QOhosTaskPromise<QPixmap> evalPromise) {
             auto thenCatchPromises = std::move(evalPromise).makeThenCatchBranches(Q_FUNC_INFO);
             m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow("snapshot()")
             .onThen(
@@ -1729,8 +1823,8 @@ QList<QRect> QOhosWindowProxy::getDisplayCutoutRects() const
 {
     // The display cutout (e.g. camera hole) is not in getWindowAvoidArea(); read
     // it from the display. Returns the bounding rects in display coordinates.
-    return QtOhos::evalInJsThreadWithPromise<QList<QRect>>(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<QList<QRect>> evalPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<QList<QRect>>(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<QList<QRect>> evalPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 evalPromise(QList<QRect>());
                 return;
@@ -1772,8 +1866,8 @@ QList<QRect> QOhosWindowProxy::getDisplayCutoutRects() const
 
 bool QOhosWindowProxy::startMoving()
 {
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1797,8 +1891,8 @@ void QOhosWindowProxy::enableDrag(bool enable)
         return;
     }
 
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1812,10 +1906,10 @@ void QOhosWindowProxy::enableDrag(bool enable)
 
 std::optional<bool> QOhosWindowProxy::isFocused() const
 {
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &) -> std::optional<bool> {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &) -> std::optional<bool> {
             if (m_jsScopeData->isWindowClosing())
-                return {};
+                return std::nullopt;
 
             return m_jsScopeData->jsWindowRef->eval<QNapi::Boolean>("isFocused()");
         },
@@ -1825,8 +1919,8 @@ std::optional<bool> QOhosWindowProxy::isFocused() const
 std::vector<QArkUi::JsWindowId> QOhosWindowProxy::queryWindowIdsByCoordinate(
     QOhosDisplayInfo::JsDisplayId displayId, const QPoint &queryLocation, std::uint32_t queryLimit)
 {
-    return QtOhos::evalInJsThreadWithPromise<std::vector<QArkUi::JsWindowId>>(
-        [&](QtOhos::JsState &jsState, auto evalPromise) {
+    return QOhosJsThreadGateway::evalWithPromise<std::vector<QArkUi::JsWindowId>>(
+        [&](QOhosJsState &jsState, auto evalPromise) {
             auto thenCatchPromises = std::move(evalPromise).makeThenCatchBranches(Q_FUNC_INFO);
             jsState.evalToPromiseOrRejectOnThrow("@ohos.window.getWindowsByCoordinate(*)", {
                 displayId.value(),
@@ -1853,11 +1947,10 @@ std::vector<QArkUi::JsWindowId> QOhosWindowProxy::queryWindowIdsByCoordinate(
 }
 
 std::vector<QArkUi::JsWindowId> QOhosWindowProxy::queryQtManagedWindowIdsByPredicate(
-    const std::function<bool(QtOhos::JsState &, const QArkUi::JsWindowRef &)> &predicate)
+    const std::function<bool(QOhosJsState &, const QArkUi::JsWindowRef &)> &predicate)
 {
-    return QtOhos::evalInJsThread([&](QtOhos::JsState &jsState) {
-        auto &jsWindowRegistry = jsState.getAttachedObjectWithLazyCreate<QOhosJsWindowRegistry>();
-        return jsWindowRegistry.queryByPredicate(jsState, predicate);
+    return QOhosJsThreadGateway::eval([&](QOhosJsState &jsState) {
+        return QOhosJsWindowRegistry::instance(jsState).queryByPredicate(jsState, predicate);
     },
     Q_FUNC_INFO);
 }
@@ -1865,8 +1958,8 @@ std::vector<QArkUi::JsWindowId> QOhosWindowProxy::queryQtManagedWindowIdsByPredi
 void QOhosWindowProxy::moveWindowToGlobal(
     const QPoint &position, const MoveConfiguration &moveConfiguration)
 {
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1881,6 +1974,7 @@ void QOhosWindowProxy::moveWindowToGlobal(
 
             m_jsScopeData->jsWindowRef->evalToPromiseOrRejectOnThrow(
                 "moveWindowToGlobal(*)", {position.x(), position.y(), moveConfigurationObject})
+                .onCatch(QtOhos::makeErrorLoggingJsCallback(Q_FUNC_INFO))
                 .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
@@ -1890,8 +1984,8 @@ std::optional<QOhosDisplayInfo::JsDisplayId> QOhosWindowProxy::tryGetMainWindowJ
 {
     return qtIsMainWindow()
         ? getWindowProperties().displayId
-        : QtOhos::evalInJsThread(
-            [&](QtOhos::JsState &) {
+        : QOhosJsThreadGateway::eval(
+            [&](QOhosJsState &) {
                 auto qUiAbilityPeer
                     = QtOhos::QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(m_jsScopeData->qAbilityPeer);
                 return qUiAbilityPeer
@@ -1903,8 +1997,8 @@ std::optional<QOhosDisplayInfo::JsDisplayId> QOhosWindowProxy::tryGetMainWindowJ
 
 void QOhosWindowProxy::shiftAppWindowFocus(QOhosWindowProxy &targetProxy)
 {
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             if (m_jsScopeData->isWindowClosing() || targetProxy.m_jsScopeData->isWindowClosing()) {
                 taskPromise();
                 return;
@@ -1918,15 +2012,6 @@ void QOhosWindowProxy::shiftAppWindowFocus(QOhosWindowProxy &targetProxy)
             .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
-}
-
-std::shared_ptr<QOhosWindowProxy> QOhosWindowProxy::create(QtOhos::JsState &jsState, QOhosWindowProxyData data)
-{
-    auto window = std::shared_ptr<QOhosWindowProxy>(new QOhosWindowProxy(std::move(data)));
-    auto &jsWindowRegistry = jsState.getAttachedObjectWithLazyCreate<QOhosJsWindowRegistry>();
-    return QtOhos::makeSharedPtrWithAttachedExtraData(
-        window,
-        jsWindowRegistry.registerJsWindow(window->m_jsScopeData->jsWindowRef));
 }
 
 QT_END_NAMESPACE

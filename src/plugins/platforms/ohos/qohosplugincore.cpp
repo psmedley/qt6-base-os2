@@ -5,10 +5,13 @@
 
 #include "qohosmtblockingcallsgateway_p.h"
 #include <QtCore/private/qohoslogger_p.h>
+#include <QtCore/private/qohosmemoizingjsthreadfetcher_p.h>
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <future>
+#include <map>
 #include <mutex>
 #include <napi.h>
 #include <napi/native_api.h>
@@ -24,8 +27,6 @@ QT_BEGIN_NAMESPACE
 namespace QtOhos {
 
 namespace {
-
-constexpr const char *forceLoadJsModulesEnvVariableName = "IO__QT__OHOS__FORCE_LOAD_JS_MODULES";
 
 constexpr const char *napiLoadableModules[] = {
     "@ohos.abilityAccessCtrl",
@@ -78,7 +79,6 @@ public:
     std::optional<QNapi::Promise> qWindowDestroyPromise() override;
     void forceResolveQWindowDestroyPromiseIfPresent(Napi::Env env) override;
     std::shared_ptr<std::atomic_bool> destroyAllowedFlag() override;
-    bool isTerminating() override;
 
     void setQWindow(Napi::Env env, QObjectThreadSafeRef) override;
 
@@ -112,7 +112,7 @@ QObjectThreadSafeRef DummyQAbilityPeer::qWindowRef()
 
 std::optional<QNapi::Promise> DummyQAbilityPeer::qWindowDestroyPromise()
 {
-    return {};
+    return std::nullopt;
 }
 
 void DummyQAbilityPeer::forceResolveQWindowDestroyPromiseIfPresent(Napi::Env)
@@ -122,11 +122,6 @@ void DummyQAbilityPeer::forceResolveQWindowDestroyPromiseIfPresent(Napi::Env)
 std::shared_ptr<std::atomic_bool> DummyQAbilityPeer::destroyAllowedFlag()
 {
     return std::make_shared<std::atomic_bool>(false);
-}
-
-bool DummyQAbilityPeer::isTerminating()
-{
-    return false;
 }
 
 void DummyQAbilityPeer::setQWindow(Napi::Env, QObjectThreadSafeRef)
@@ -230,19 +225,40 @@ QNapi::Symbol getJsWindowsTrackerIsClosingPropSymbol(JsState &jsState)
     return jsState.getJsSymbolForType<SymbolTag>();
 }
 
-QNapi::Object loadJsModuleViaNapiOrFail(napi_env env, const std::string &moduleName)
+std::optional<QNapi::Object> tryLoadJsModuleViaNapi(napi_env env, const std::string &moduleName)
 {
     qOhosPrintfDebug("%s: loading napi module '%s' via napi_load_module()", Q_FUNC_INFO, moduleName.c_str());
 
     napi_value result = nullptr;
     auto status = napi_load_module(env, moduleName.c_str(), &result);
     if (status != napi_ok) {
-        qOhosReportFatalErrorAndAbort(
+        Napi::Env napiEnv(env);
+        if (napiEnv.IsExceptionPending())
+            napiEnv.GetAndClearPendingException();
+        qOhosPrintfWarning(
             "%s: napi_load_module failed for module '%s' (status=%d)",
             Q_FUNC_INFO, moduleName.c_str(), static_cast<int>(status));
+        return std::nullopt;
+    }
+
+    Napi::Value resultValue(env, result);
+    if (!resultValue.IsObject()) {
+        qOhosPrintfWarning(
+            "%s: napi_load_module returned %s instead of an object for module '%s'",
+            Q_FUNC_INFO, QNapi::getValueTypeString(resultValue).c_str(), moduleName.c_str());
+        return std::nullopt;
     }
 
     return QNapi::Object(env, result);
+}
+
+QNapi::Object loadJsModuleViaNapiOrFail(napi_env env, const std::string &moduleName)
+{
+    auto optModule = tryLoadJsModuleViaNapi(env, moduleName);
+    if (!optModule)
+        qOhosReportFatalErrorAndAbort("%s: required module '%s' not loaded", Q_FUNC_INFO, moduleName.c_str());
+
+    return optModule.value();
 }
 
 QNapi::Object loadJsModuleViaEtsFactoryOrFail(
@@ -273,6 +289,24 @@ std::function<T(JsState &)> makeMemoizingJsValueSupplier(std::function<T(JsState
     };
 }
 
+bool isAbilityTerminating(QNapi::Object ability)
+{
+    try {
+        return ability.eval<QNapi::Boolean>("context.isTerminating()");
+    } catch (const Napi::Error &error) {
+        qOhosPrintfWarning("context.isTerminating() failed (%s), assuming the Ability is terminating", error.what());
+        return true;
+    }
+}
+
+bool isAbilityPeerClosing(std::shared_ptr<QAbilityPeer> abilityPeer)
+{
+    auto optUiAbilityPeer = QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(abilityPeer);
+    return optUiAbilityPeer
+        && (JsWindowsTracker::isWindowClosing(optUiAbilityPeer->window())
+            || isAbilityTerminating(optUiAbilityPeer->qAbility()));
+}
+
 class JsStateImpl : public JsState
 {
 public:
@@ -287,15 +321,17 @@ public:
     void addQAbilityPeerInJsThread(std::shared_ptr<QAbilityPeer> qAbilityPeer);
     void removeMatchingQAbilityPeerInJsThread(QNapi::Object qAbility);
 
-    void dispatchNewWantInJsThread(QNapi::Object want, QNapi::Object launchParam);
+    void dispatchNewWantInJsThread(QNapi::Object qAbility, QNapi::Object want, QNapi::Object launchParam);
 
     void invokeTask(std::function<void(JsState &)> &&task);
 
     napi_env env() override;
     QNapi::Object getModule(const std::string &moduleName);
+    std::vector<std::string> predefinedJsModuleNames() const;
 
     QNapi::Object appLaunchWant() override;
     std::optional<QNapi::Object> optAppLaunchParam() override;
+    std::optional<QNapi::Object> tryGetModule(const std::string &moduleName) override;
 
     QNapi::Object defaultWindowStageOrEmpty() override;
     QNapi::Object defaultUiContextOrEmpty() override;
@@ -303,23 +339,18 @@ public:
     std::shared_ptr<QAbilityPeer> defaultQAbilityPeer() override;
     std::shared_ptr<QAbilityPeer> tryGetQAbilityPeerByInstanceId(const std::string &instanceId) override;
     std::shared_ptr<QAbilityPeer> tryGetQAbilityPeerByInstance(QNapi::Object qAbility) override;
-    std::shared_ptr<QAbilityPeer> tryGetQAbilityPeerByQWindow(QObjectThreadSafeRef qwindow) override;
     std::optional<QNapi::Object> tryGetJsWindowByQWindow(QObjectThreadSafeRef qwindow) override;
     std::optional<QNapi::Object> tryGetQAbilityByQWindow(QObjectThreadSafeRef qwindow) override;
     std::optional<QNapi::Object> defaultQAbility() override;
 
     void visitEachQAbilityPeer(const std::function<void(std::shared_ptr<QAbilityPeer>)> &visitor) override;
 
-    void startNewQAbilityInstance(
-        QNapi::Object baseQAbility, QObjectThreadSafeRef qwindow,
-        QNapi::Object optStartOptions,
-        std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc) override;
-
     void startAppProcess(
         const std::string &processId, QNapi::Object requestWant,
         QNapi::Object optStartOptions, std::function<void(QOhosJsState &)> continueFunc) override;
 
-    void addNewWantConsumer(QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object> wantConsumer) override;
+    std::shared_ptr<void> registerNewWantConsumer(
+        QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object, QNapi::Object> wantConsumer) override;
 
     void setOnContinueRequestsHandler(
         QNapi::Object qAbility,
@@ -348,8 +379,6 @@ private:
         const std::type_info &enumTypeInfo, OhosEnumInfo (*ohosEnumInfoFactory)());
     std::vector<std::pair<int, double>> resolveOhosEnumEnumerators(const OhosEnumInfo &enumInfo);
 
-    void forceLoadAllJsModulesIfRequested();
-
     pthread_t m_jsThread = {};
     napi_env m_env = nullptr;
     QNapi::Reference<QNapi::Object> m_appLaunchWant;
@@ -357,9 +386,11 @@ private:
     std::shared_ptr<QAbilityPeer> m_defaultQAbilityPeer;
     std::map<std::string, std::shared_ptr<QAbilityPeer>> m_qAbilityPeers;
     std::map<std::string, std::function<QNapi::Object(JsState &)>> m_jsModulesFactories;
+    std::map<std::string, QNapi::Reference<QNapi::Object>> m_onDemandJsModules;
     std::shared_ptr<AppFunctions> m_appFunctions;
     PreQueuingJsTasksExecutor m_tasksExecutor;
-    std::vector<QOhosConsumer<JsState &, QNapi::Object, QNapi::Object>> m_newWantConsumers;
+    std::map<std::uint64_t, std::shared_ptr<QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object, QNapi::Object>>> m_newWantConsumers;
+    std::uint64_t m_nextNewWantConsumerId = 1;
     std::map<std::type_index, std::vector<std::pair<int, double>>> m_ohosEnumsEnumerators;
     std::map<std::type_index, QNapi::Reference<QNapi::Symbol>> m_jsSymbolsRefs;
     QtRunMode m_qtRunMode;
@@ -410,8 +441,6 @@ void JsStateImpl::initInJsThread(
 
 void JsStateImpl::addQAbilityPeerInJsThread(std::shared_ptr<QAbilityPeer> qAbilityPeer)
 {
-    forceLoadAllJsModulesIfRequested();
-
     if (m_appLaunchWant.IsEmpty())
         m_appLaunchWant = Napi::Persistent(qAbilityPeer->launchWant());
 
@@ -458,11 +487,20 @@ void JsStateImpl::removeMatchingQAbilityPeerInJsThread(QNapi::Object qAbility)
     }
 }
 
-void JsStateImpl::dispatchNewWantInJsThread(QNapi::Object want, QNapi::Object launchParam)
+void JsStateImpl::dispatchNewWantInJsThread(
+    QNapi::Object qAbility, QNapi::Object want, QNapi::Object launchParam)
 {
-    const auto consumersCount = m_newWantConsumers.size();
-    for (std::size_t i = 0; i < consumersCount; ++i)
-        m_newWantConsumers[i](*this, want, launchParam);
+    std::vector<std::uint64_t> consumersIds;
+    for (const auto &consumerEntry : m_newWantConsumers)
+        consumersIds.push_back(consumerEntry.first);
+
+    for (auto consumerId : consumersIds) {
+        auto consumerIter = m_newWantConsumers.find(consumerId);
+        if (consumerIter != m_newWantConsumers.end()) {
+            auto consumer = consumerIter->second;
+            (*consumer)(*this, qAbility, want, launchParam);
+        }
+    }
 }
 
 void JsStateImpl::invokeTask(std::function<void(JsState &)> &&task)
@@ -475,15 +513,12 @@ napi_env JsStateImpl::env()
     return m_env;
 }
 
-void JsStateImpl::forceLoadAllJsModulesIfRequested()
+std::vector<std::string> JsStateImpl::predefinedJsModuleNames() const
 {
-    if (qEnvironmentVariableIntValue(forceLoadJsModulesEnvVariableName) == 0)
-        return;
-
-    qOhosPrintfDebug("%s: forcibly loading all JS modules", Q_FUNC_INFO);
-
+    std::vector<std::string> moduleNames;
     for (const auto &moduleFactoryEntry : m_jsModulesFactories)
-        getModule(moduleFactoryEntry.first);
+        moduleNames.push_back(moduleFactoryEntry.first);
+    return moduleNames;
 }
 
 QNapi::Object JsStateImpl::getModule(const std::string &moduleName)
@@ -495,6 +530,24 @@ QNapi::Object JsStateImpl::getModule(const std::string &moduleName)
         throw QNapi::makeLoggedException(m_env, "JS module not found: "s + moduleName);
 
     return moduleFactoryIter->second(*this);
+}
+
+std::optional<QNapi::Object> JsStateImpl::tryGetModule(const std::string &moduleName)
+{
+    auto moduleFactoryIter = m_jsModulesFactories.find(moduleName);
+    if (moduleFactoryIter != m_jsModulesFactories.end())
+        return moduleFactoryIter->second(*this);
+
+    auto onDemandModuleIter = m_onDemandJsModules.find(moduleName);
+    if (onDemandModuleIter != m_onDemandJsModules.end())
+        return onDemandModuleIter->second.Value();
+
+    auto optModule = tryLoadJsModuleViaNapi(m_env, moduleName);
+    if (!optModule)
+        return std::nullopt;
+
+    m_onDemandJsModules.emplace(moduleName, QNapi::Reference<>::makePersistentFrom(optModule.value()));
+    return optModule;
 }
 
 QNapi::Object JsStateImpl::appLaunchWant()
@@ -511,7 +564,7 @@ std::optional<QNapi::Object> JsStateImpl::optAppLaunchParam()
 
 QNapi::Object JsStateImpl::defaultWindowStageOrEmpty()
 {
-    auto qUiAbilityPeer = QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(m_defaultQAbilityPeer);
+    auto qUiAbilityPeer = QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(defaultQAbilityPeer());
     if (!qUiAbilityPeer)
         return QNapi::Object();
 
@@ -520,11 +573,24 @@ QNapi::Object JsStateImpl::defaultWindowStageOrEmpty()
 
 QNapi::Object JsStateImpl::defaultUiContextOrEmpty()
 {
-    return m_defaultQAbilityPeer->uiContext();
+    return defaultQAbilityPeer()->uiContext();
 }
 
 std::shared_ptr<QAbilityPeer> JsStateImpl::defaultQAbilityPeer()
 {
+    if (isAbilityPeerClosing(m_defaultQAbilityPeer)) {
+        auto optLivePeer = tryFindMatchingQAbilityPeer(
+            [](const auto &peer) {
+                return !isAbilityPeerClosing(peer);
+            });
+        if (optLivePeer) {
+            qOhosPrintfInfo(
+                "JsStateImpl: default Ability with instanceId='%s' is closing, switching to instanceId='%s'",
+                m_defaultQAbilityPeer->instanceId().c_str(), optLivePeer->instanceId().c_str());
+            m_defaultQAbilityPeer = optLivePeer;
+        }
+    }
+
     return m_defaultQAbilityPeer;
 }
 
@@ -543,32 +609,24 @@ std::shared_ptr<QAbilityPeer> JsStateImpl::tryGetQAbilityPeerByInstance(QNapi::O
         });
 }
 
-std::shared_ptr<QAbilityPeer> JsStateImpl::tryGetQAbilityPeerByQWindow(QObjectThreadSafeRef qwindow)
-{
-    auto optQAbilityPeer = tryFindMatchingQAbilityPeer(
-        [&](const auto &peer) {
-            return peer->qWindowRef() == qwindow;
-        });
-    if (optQAbilityPeer)
-        return optQAbilityPeer;
-
-    auto &jsWindowRegistry = JsState::getAttachedObjectWithLazyCreate<QOhosJsWindowRegistry>();
-    auto optJsWindowRef = jsWindowRegistry.tryFindJsWindowByQWindowRef(qwindow);
-    return optJsWindowRef
-        ? tryGetQAbilityPeerByInstanceId(optJsWindowRef->owningQAbilityInstanceId())
-        : nullptr;
-}
-
 std::optional<QNapi::Object> JsStateImpl::tryGetJsWindowByQWindow(QObjectThreadSafeRef qwindow)
 {
-    auto &jsWindowRegistry = JsState::getAttachedObjectWithLazyCreate<QOhosJsWindowRegistry>();
-    auto optJsWindowRef = jsWindowRegistry.tryFindJsWindowByQWindowRef(qwindow);
+    auto optJsWindowRef = QOhosJsWindowRegistry::instance(*this).tryFindJsWindowByQWindowRef(qwindow);
     return optJsWindowRef ? std::optional(optJsWindowRef->jsObject()) : std::nullopt;
 }
 
 std::optional<QNapi::Object> JsStateImpl::tryGetQAbilityByQWindow(QObjectThreadSafeRef qwindow)
 {
-    auto qAbilityPeer = tryGetQAbilityPeerByQWindow(qwindow);
+    auto qAbilityPeer = tryFindMatchingQAbilityPeer(
+        [&](const auto &peer) {
+            return peer->qWindowRef() == qwindow;
+        });
+    if (!qAbilityPeer) {
+        auto optJsWindowRef = QOhosJsWindowRegistry::instance(*this).tryFindJsWindowByQWindowRef(qwindow);
+        if (optJsWindowRef)
+            qAbilityPeer = tryGetQAbilityPeerByInstanceId(
+                optJsWindowRef->owningQAbilityInstanceId());
+    }
     return qAbilityPeer ? std::optional(qAbilityPeer->qAbility()) : std::nullopt;
 }
 
@@ -604,7 +662,7 @@ void JsStateImpl::setOnContinueRequestsHandler(
                             Q_FUNC_INFO, result.DoubleValue());
                     }
                     resultConsumer(
-                        static_cast<JsState &>(resultJsState),
+                        JsState::castFrom(resultJsState),
                         optResultEnum.value_or(QOhosAbilityOnContinueResult::REJECT));
                 });
         });
@@ -629,15 +687,6 @@ void JsStateImpl::visitEachQAbilityPeer(const std::function<void(std::shared_ptr
         visitor(qAbilityPeerEntry.second);
 }
 
-void JsStateImpl::startNewQAbilityInstance(
-    QNapi::Object baseQAbility, QObjectThreadSafeRef qwindow,
-    QNapi::Object optStartOptions,
-    std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc)
-{
-    m_appFunctions->startQAbilityInstance(
-        baseQAbility, qwindow, optStartOptions, std::move(startupNotifyFunc));
-}
-
 void JsStateImpl::startAppProcess(
     const std::string &processId, QNapi::Object requestWant,
     QNapi::Object optStartOptions, std::function<void(QOhosJsState &)> continueFunc)
@@ -651,9 +700,15 @@ void JsStateImpl::startAppProcess(
     }
 }
 
-void JsStateImpl::addNewWantConsumer(QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object> wantConsumer)
+std::shared_ptr<void> JsStateImpl::registerNewWantConsumer(
+    QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object, QNapi::Object> wantConsumer)
 {
-    m_newWantConsumers.push_back(std::move(wantConsumer));
+    const auto consumerId = m_nextNewWantConsumerId++;
+    m_newWantConsumers.emplace(consumerId, moveToSharedPtr(std::move(wantConsumer)));
+    return makeDestroyNotifier(
+        [this, consumerId]() {
+            m_newWantConsumers.erase(consumerId);
+        });
 }
 
 void JsStateImpl::startNoUiChildProcess(const std::string &libraryName, const std::vector<std::string> &args)
@@ -836,7 +891,10 @@ JsStateImpl &getJsStateImpl()
 QOhosMtBlockingCallsGateway<JsState> &getQtJsBlockingCallsGateway()
 {
     static auto qtJsBlockingCallsGateway = QOhosMtBlockingCallsGateway<JsState>::makeInstance(
-        invokeInQtThread, invokeInJsThread);
+        invokeInQtThread,
+        [](std::function<void(JsState &)> task) {
+            getJsStateImpl().invokeTask(std::move(task));
+        });
     return *qtJsBlockingCallsGateway;
 }
 
@@ -845,7 +903,7 @@ class JsThreadOpsImpl : public ::QOhosJsThreadOps
 public:
     QOhosJsState &jsState() override;
 
-    void invoke(std::function<void(QOhosJsState &)> task) override;
+    void invoke(std::function<void(QOhosJsState &)> &&task) override;
     void invokeAndWaitForContinue(
         std::function<void(QOhosJsState &, QOhosTaskPromise<>)> &&task,
         std::string callerContextName) override;
@@ -859,122 +917,17 @@ QOhosJsState &JsThreadOpsImpl::jsState()
     return getJsStateImpl();
 }
 
-void JsThreadOpsImpl::invoke(std::function<void(QOhosJsState &)> task)
+void JsThreadOpsImpl::invoke(std::function<void(QOhosJsState &)> &&task)
 {
-    QtOhos::invokeInJsThread(std::move(task));
+    getJsStateImpl().invokeTask(
+        [sharedTask = takeFunctionToSharedPtr(task)](JsState &jsState) {
+            const auto takenTask = std::exchange(*sharedTask, nullptr);
+            takenTask(jsState);
+        });
 }
 
 void JsThreadOpsImpl::invokeAndWaitForContinue(
     std::function<void(QOhosJsState &, QOhosTaskPromise<>)> &&task,
-    std::string callerContextName)
-{
-    QtOhos::invokeInJsThreadAndWaitForContinue(std::move(task), std::move(callerContextName));
-}
-
-void JsThreadOpsImpl::runAndWait(
-    const std::function<void(QOhosJsState &)> &task,
-    std::string callerContextName)
-{
-    QtOhos::runInJsThreadAndWait(task, std::move(callerContextName));
-}
-
-}
-
-AppFunctions::~AppFunctions() = default;
-
-QAbilityPeer::~QAbilityPeer() = default;
-
-QAbilityPeer::QAbilityPeer() = default;
-
-QUiAbilityPeer::QUiAbilityPeer() = default;
-
-QUiAbilityPeer::~QUiAbilityPeer() = default;
-
-const nullptr_t QUiAbilityPeer::typeIdObject = {};
-
-void *QUiAbilityPeer::tryCastWithTypeIdObject(const void *matchTypeIdObject)
-{
-    return matchTypeIdObject == &typeIdObject ? this : nullptr;
-}
-
-std::shared_ptr<QUiAbilityPeer> QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(
-    std::shared_ptr<QAbilityPeer> qAbilityPeer)
-{
-    if (!qAbilityPeer)
-        return nullptr;
-
-    auto qUiAbilityPeer = reinterpret_cast<QUiAbilityPeer *>(
-        qAbilityPeer->tryCastWithTypeIdObject(&typeIdObject));
-
-    return qUiAbilityPeer != nullptr
-        ? qUiAbilityPeer->shared_from_this()
-        : nullptr;
-}
-
-QAbilityEngine::~QAbilityEngine() = default;
-
-QAbilityEngine::QAbilityEngine() = default;
-
-JsState::~JsState() = default;
-
-JsState::JsState() = default;
-
-JsState &CallbackInfo::jsState() const
-{
-    return getJsStateImpl();
-}
-
-void JsWindowsTracker::tagWindowAsClosing(QNapi::Object jsWindow, const char *logContext)
-{
-    qOhosPrintfDebug("Tagging JS Window as closing (from: %s)", logContext);
-    Napi::HandleScope funcScope{jsWindow.Env()};
-    jsWindow.Set(
-        getJsWindowsTrackerIsClosingPropSymbol(getJsStateImpl()),
-        QNapi::Boolean::New(jsWindow.Env(), true));
-}
-
-bool JsWindowsTracker::isWindowClosing(QNapi::Object jsWindow)
-{
-    Napi::HandleScope funcScope{jsWindow.Env()};
-    auto isClosingPropSymbol = getJsWindowsTrackerIsClosingPropSymbol(getJsStateImpl());
-    auto isClosingValue = jsWindow.Has(isClosingPropSymbol)
-        ? jsWindow.Get(isClosingPropSymbol)
-        : QNapi::Value();
-    return isClosingValue.IsBoolean() && QNapi::checkedCast<QNapi::Boolean>(isClosingValue).Value();
-}
-
-void initJsThreadState(
-    napi_env env, std::map<std::string, QNapi::Reference<QNapi::Function>> &&jsModulesFactories,
-    std::shared_ptr<AppFunctions> appFunctions, QtRunMode qtRunMode)
-{
-    static JsThreadOpsImpl jsThreadOpsImpl;
-    QOhosJsThreadOps::registerInstance(&jsThreadOpsImpl);
-
-    getJsStateImpl().initInJsThread(env, std::move(jsModulesFactories), appFunctions, qtRunMode);
-}
-
-void addJsQAbilityPeer(std::shared_ptr<QAbilityPeer> qAbilityPeer)
-{
-    getJsStateImpl().addQAbilityPeerInJsThread(qAbilityPeer);
-}
-
-void removeMatchingJsQAbilityPeer(QNapi::Object qAbility)
-{
-    getJsStateImpl().removeMatchingQAbilityPeerInJsThread(qAbility);
-}
-
-void dispatchNewWant(QNapi::Object want, QNapi::Object launchParam)
-{
-    getJsStateImpl().dispatchNewWantInJsThread(want, launchParam);
-}
-
-void invokeInJsThread(std::function<void(JsState &)> task)
-{
-    getJsStateImpl().invokeTask(std::move(task));
-}
-
-void invokeInJsThreadAndWaitForContinue(
-    std::function<void(JsState &, QOhosTaskPromise<>)> &&task,
     std::string callerContextName)
 {
     const auto funcInfo = Q_FUNC_INFO;
@@ -1045,7 +998,7 @@ void invokeInJsThreadAndWaitForContinue(
             },
             callerContextName);
 
-        invokeInJsThread(
+        getJsStateImpl().invokeTask(
             [catchingTaskWrapper = std::move(catchingTaskWrapper), sharedTaskPromise](JsState &jsState) {
                 catchingTaskWrapper(jsState, std::move(*sharedTaskPromise));
             });
@@ -1060,19 +1013,126 @@ void invokeInJsThreadAndWaitForContinue(
     }
 }
 
-void runInJsThreadAndWait(
-    const std::function<void(JsState &)> &task, std::string callerContextName)
+void JsThreadOpsImpl::runAndWait(
+    const std::function<void(QOhosJsState &)> &task,
+    std::string callerContextName)
 {
     if (getJsStateImpl().isJsThread()) {
         task(getJsStateImpl());
     } else {
-        invokeInJsThreadAndWaitForContinue(
+        invokeAndWaitForContinue(
             [&](auto &jsState, auto taskPromise) {
                 task(jsState);
                 taskPromise();
             },
             std::move(callerContextName));
     }
+}
+
+}
+
+AppFunctions::~AppFunctions() = default;
+
+QAbilityPeer::~QAbilityPeer() = default;
+
+QAbilityPeer::QAbilityPeer() = default;
+
+QUiAbilityPeer::QUiAbilityPeer() = default;
+
+QUiAbilityPeer::~QUiAbilityPeer() = default;
+
+const nullptr_t QUiAbilityPeer::typeIdObject = {};
+
+void *QUiAbilityPeer::tryCastWithTypeIdObject(const void *matchTypeIdObject)
+{
+    return matchTypeIdObject == &typeIdObject ? this : nullptr;
+}
+
+std::shared_ptr<QUiAbilityPeer> QUiAbilityPeer::tryCastFromQAbilityPeerOrNull(
+    std::shared_ptr<QAbilityPeer> qAbilityPeer)
+{
+    if (!qAbilityPeer)
+        return nullptr;
+
+    auto qUiAbilityPeer = reinterpret_cast<QUiAbilityPeer *>(
+        qAbilityPeer->tryCastWithTypeIdObject(&typeIdObject));
+
+    return qUiAbilityPeer != nullptr
+        ? qUiAbilityPeer->shared_from_this()
+        : nullptr;
+}
+
+JsState::~JsState() = default;
+
+JsState::JsState() = default;
+
+JsState &JsState::castFrom(QOhosJsState &jsState)
+{
+    if (&jsState != &getJsStateImpl())
+        qOhosReportFatalErrorAndAbort("%s: jsState is not the plugin's JsState", Q_FUNC_INFO);
+
+    return static_cast<JsState &>(jsState);
+}
+
+JsState &CallbackInfo::jsState() const
+{
+    return getJsStateImpl();
+}
+
+void JsWindowsTracker::tagWindowAsClosing(QNapi::Object jsWindow, const char *logContext)
+{
+    qOhosPrintfDebug("Tagging JS Window as closing (from: %s)", logContext);
+    Napi::HandleScope funcScope{jsWindow.Env()};
+    jsWindow.Set(
+        getJsWindowsTrackerIsClosingPropSymbol(getJsStateImpl()),
+        QNapi::Boolean::New(jsWindow.Env(), true));
+}
+
+bool JsWindowsTracker::isWindowClosing(QNapi::Object jsWindow)
+{
+    Napi::HandleScope funcScope{jsWindow.Env()};
+    auto isClosingPropSymbol = getJsWindowsTrackerIsClosingPropSymbol(getJsStateImpl());
+    auto isClosingValue = jsWindow.Has(isClosingPropSymbol)
+        ? jsWindow.Get(isClosingPropSymbol)
+        : QNapi::Value();
+    return isClosingValue.IsBoolean() && QNapi::checkedCast<QNapi::Boolean>(isClosingValue).Value();
+}
+
+std::vector<std::string> predefinedJsModuleNames()
+{
+    return getJsStateImpl().predefinedJsModuleNames();
+}
+
+void initJsThreadState(
+    napi_env env, std::map<std::string, QNapi::Reference<QNapi::Function>> &&jsModulesFactories,
+    std::shared_ptr<AppFunctions> appFunctions, QtRunMode qtRunMode)
+{
+    static JsThreadOpsImpl jsThreadOpsImpl;
+    QOhosJsThreadOps::registerInstance(&jsThreadOpsImpl);
+
+    getJsStateImpl().initInJsThread(env, std::move(jsModulesFactories), appFunctions, qtRunMode);
+
+    qOhosEnableMemoizingJsThreadFetchers(getJsStateImpl());
+}
+
+bool isJsThread()
+{
+    return getJsStateImpl().isJsThread();
+}
+
+void addJsQAbilityPeer(std::shared_ptr<QAbilityPeer> qAbilityPeer)
+{
+    getJsStateImpl().addQAbilityPeerInJsThread(qAbilityPeer);
+}
+
+void removeMatchingJsQAbilityPeer(QNapi::Object qAbility)
+{
+    getJsStateImpl().removeMatchingQAbilityPeerInJsThread(qAbility);
+}
+
+void dispatchNewWant(QNapi::Object qAbility, QNapi::Object want, QNapi::Object launchParam)
+{
+    getJsStateImpl().dispatchNewWantInJsThread(qAbility, want, launchParam);
 }
 
 bool tryInvokeInQtThreadAndTryWaitForContinue(

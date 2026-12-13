@@ -127,6 +127,8 @@ qint64 QAndroidApkFileEngine::read(char *data, qint64 maxlen)
         return -1;
 
     QJniArray<jbyte> byteArray = m_apkFileEngine.callMethod<jbyte[]>("read", jlong(maxlen));
+    if (!byteArray.isValid())
+        return -1;
 
     QJniEnvironment env;
     env->GetByteArrayRegion(byteArray.arrayObject(), 0, byteArray.size(), (jbyte*)data);
@@ -153,12 +155,16 @@ QAbstractFileEngine::FileFlags QAndroidApkFileEngine::fileFlags(FileFlags type) 
 QString QAndroidApkFileEngine::fileName(FileName file) const
 {
     switch (file) {
+    case CanonicalPathName:
+    case CanonicalName:
+        // An entry missing from the APK has no canonical name.
+        if (!m_fileInfo)
+            return QString();
+        Q_FALLTHROUGH();
     case PathName:
     case AbsolutePathName:
-    case CanonicalPathName:
     case DefaultName:
     case AbsoluteName:
-    case CanonicalName:
         return m_fileName;
     case BaseName:
         return m_fileName.mid(m_fileName.lastIndexOf(u'/') + 1);

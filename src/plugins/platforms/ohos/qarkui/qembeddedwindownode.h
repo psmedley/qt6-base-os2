@@ -20,7 +20,6 @@
 #include <optional>
 #include <qarkui/input.h>
 #include <qarkui/qnativenodeapi.h>
-#include <qohosplugincore.h>
 #include <qohosudmf.h>
 #include <render/qxcomponent.h>
 #include <vector>
@@ -111,6 +110,7 @@ public:
     std::shared_ptr<void> startDrag(
         std::vector<std::shared_ptr<::OH_PixelmapNative>> pixelMaps, const QPointF &hotspot,
         QOhosUdmfData udmfData, std::function<void(::ArkUI_DragAndDropInfo *)> statusListener);
+    void enableDropDisallowedBadge();
 
     void raise();
     void lower();

@@ -39,6 +39,8 @@ private slots:
     void frontMatter();
     void charFormatWrapping_data();
     void charFormatWrapping();
+    void charFormatWrapOpeningIndicator_data();
+    void charFormatWrapOpeningIndicator();
     void charFormat_data();
     void charFormat();
     void rewriteDocument_data();
@@ -337,7 +339,7 @@ void tst_QTextMarkdownWriter::testWriteNestedNumericLists()
     // While we can set the start index for a block, if list items intersect each other, they will
     // still use the list numbering.
     const QString expected = QString::fromLatin1(
-                "1.  ListItem 1\n    1)  ListItem 2\n        1.  ListItem 3\n2.  ListItem 4\n    2)  ListItem 5\n");
+                "1.  ListItem 1\n    1)  ListItem 2\n        1.  ListItem 3\n2.  ListItem 4\n\n    2)  ListItem 5\n");
     if (output != expected && isMainFontFixed())
         QEXPECT_FAIL("", "fixed-pitch main font (QTBUG-103484)", Continue);
     QCOMPARE(output, expected);
@@ -380,7 +382,10 @@ void tst_QTextMarkdownWriter::testWriteNumericListWithStart()
 
     // This will look out of place: it's in a different position than its list would suggest.
     // Generates invalid markdown numbering (OK for humans, but md4c will parse it differently than we "meant").
-    // TODO QTBUG-111707: the writer needs to add newlines, otherwise ListItem 5 becomes part of the text for ListItem 4.
+    // Since it resumes a deeper list with a number other than 1, it cannot interrupt
+    // ListItem 4's paragraph (https://spec.commonmark.org/0.31.2/#list-items), so the
+    // writer separates them with a blank line: otherwise re-reading would make
+    // ListItem 5 part of the text of ListItem 4 (QTBUG-111707).
     cursor.insertBlock();
     cursor.insertText("ListItem 5");
     list2->add(cursor.block());
@@ -404,6 +409,7 @@ void tst_QTextMarkdownWriter::testWriteNumericListWithStart()
     1)  ListItem 2
         1.  ListItem 3
 3.  ListItem 4
+
     2)  ListItem 5
 0.  SecondList Item 0
 1.  SecondList Item 1
@@ -427,6 +433,17 @@ void tst_QTextMarkdownWriter::testWriteNumericListWithStart()
     if (output != expected && isMainFontFixed())
         QEXPECT_FAIL("", "fixed-pitch main font (QTBUG-103484)", Continue);
     QCOMPARE(output, expected);
+
+    // QTBUG-111707: each item must still be a separate block after re-reading;
+    // without the blank line, ListItem 5 was absorbed into ListItem 4's text.
+    QTextDocument reread;
+    reread.setMarkdown(output);
+    QStringList rereadItems;
+    for (QTextBlock b = reread.begin(); b.isValid(); b = b.next())
+        rereadItems << b.text();
+    QCOMPARE(rereadItems, QStringList({ "ListItem 1", "ListItem 2", "ListItem 3",
+                                        "ListItem 4", "ListItem 5",
+                                        "SecondList Item 0", "SecondList Item 1" }));
 }
 
 void tst_QTextMarkdownWriter::testWriteTable()
@@ -629,6 +646,64 @@ void tst_QTextMarkdownWriter::charFormatWrapping() // QTBUG-116927
     }
 }
 
+void tst_QTextMarkdownWriter::charFormatWrapOpeningIndicator_data()
+{
+    QTest::addColumn<QTextFormat::Property>("property");
+    QTest::addColumn<QVariant>("propertyValue");
+    QTest::addColumn<QString>("expectedIndicator");
+
+    QTest::newRow("FontFixedPitch") << QTextFormat::FontFixedPitch << QVariant(true) << "`";
+    QTest::newRow("FontItalic") << QTextFormat::FontItalic << QVariant(true) << "*";
+    QTest::newRow("FontUnderline") << QTextFormat::FontUnderline << QVariant(true) << "_";
+    QTest::newRow("FontStrikeOut") << QTextFormat::FontStrikeOut << QVariant(true) << "~~";
+    QTest::newRow("FontWeight") << QTextFormat::FontWeight << QVariant(700) << "**";
+}
+
+void tst_QTextMarkdownWriter::charFormatWrapOpeningIndicator() // QTBUG-150359
+{
+    QFETCH(QTextFormat::Property, property);
+    QFETCH(QVariant, propertyValue);
+    QFETCH(QString, expectedIndicator);
+
+    // Vary the column at which the formatted span begins, so that in some
+    // iterations it begins right around the wrapping column.
+    for (int pad = 0; pad < 24; ++pad) {
+        QTextDocument doc;
+        QTextCursor cursor(&doc);
+        cursor.insertText("word word word word word word word word word word word word "
+                          + QString(pad, u'x') + u' ');
+        QTextCharFormat fmt;
+        fmt.setProperty(property, propertyValue);
+        cursor.setCharFormat(fmt);
+        cursor.insertText("formatted");
+        cursor.setCharFormat({});
+        cursor.insertText(" and some trailing words here to finish the line off");
+
+        QString md;
+        QTextStream ts(&md, QIODevice::WriteOnly);
+        QTextMarkdownWriter writer(ts, QTextDocument::MarkdownDialectGitHub);
+        writer.writeAll(&doc);
+
+        const auto indicatorIdx = md.indexOf(expectedIndicator);
+        // the starting indicator always exists, except in case of font problems on some CI platforms
+        if (indicatorIdx <= 0)
+            QSKIP("starting indicator not found, probably due to platform font problems (QTBUG-103484 etc.)");
+
+        qCDebug(lcTests) << "pad" << pad << ":" << md;
+        // An indicator that ends a line is only acceptable if it closes a span
+        // that the same line opened: "`formatted`" may end a line, but a lone
+        // opening "`" must not be left stranded there, away from its text.
+        for (const auto line : QStringView{md}.split(u'\n')) {
+            if (!line.endsWith(expectedIndicator))
+                continue;
+            const auto count = line.count(expectedIndicator);
+            QVERIFY2(count % 2 == 0,
+                     qPrintable(QLatin1String("line ends with an unclosed opening indicator, pad ")
+                                + QString::number(pad) + ": " + line.toString()));
+        }
+    }
+}
+
 void tst_QTextMarkdownWriter::charFormat_data()
 {
     QTest::addColumn<QTextFormat::Property>("property");
@@ -761,6 +836,7 @@ void tst_QTextMarkdownWriter::rewriteDocument_data()
     QTest::newRow("lists and code blocks") << "listsAndCodeBlocks.md";
     QTest::newRow("front matter") << "yaml.md";
     QTest::newRow("long headings") << "longHeadings.md";
+    QTest::newRow("table with formatted spans") << "tableSpans.md";
 }
 
 void tst_QTextMarkdownWriter::rewriteDocument()
@@ -841,6 +917,25 @@ void tst_QTextMarkdownWriter::fromHtml_data()
     QTest::newRow("table with backslash in cell") << // QTBUG-96051
             "<table><tr><td>1011011 [</td><td>1011100 backslash \\</td></tr></table>" <<
             "|1011011 [|1011100 backslash \\\\|";
+    QTest::newRow("table with formatted spans") << // QTBUG-107731
+            "<table>"
+            "<tr><td>short</td><td>short's description</td></tr>"
+            "<tr><td><code>longer</code></td><td>a longer description</td></tr>"
+            "<tr><td><i>emph</i></td><td>emphatically</td></tr>"
+            "<tr><td><b>bold</b></td><td>emboldened</td></tr>"
+            "</table>" <<
+            "|short   |short's description |\n"
+            "|--------|--------------------|\n"
+            "|`longer`|a longer description|\n"
+            "|*emph*  |emphatically        |\n"
+            "|**bold**|emboldened          |";
+    QTest::newRow("wrap before opening backtick") << // QTBUG-150359
+            "<p>word word word word word word word word word word word word "
+            "xxxxxxxxxxxxxxxxxxx <code>monospaced</code> and some trailing words "
+            "here to finish the line off</p>" <<
+            // the trailing space before the newline is pre-existing behavior
+            "word word word word word word word word word word word word xxxxxxxxxxxxxxxxxxx \n"
+            "`monospaced` and some trailing words here to finish the line off";
     // https://spec.commonmark.org/0.31.2/#example-12
     // escaping punctuation is ok, but QTextMarkdownWriter currently doesn't do that (which is also ok)
     QTest::newRow("punctuation") <<

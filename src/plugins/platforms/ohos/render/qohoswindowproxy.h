@@ -8,6 +8,7 @@
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/qflags.h>
 #include <QtCore/qglobal.h>
+#include <QtCore/qharmonyjsobjectref.h>
 #include <QtCore/qobject.h>
 #include <QtCore/qpoint.h>
 #include <QtCore/qpointer.h>
@@ -23,8 +24,9 @@
 #include <qarkui/input.h>
 #include <qarkui/window.h>
 #include <qohosdisplayinfo.h>
-#include <qohosenums.h>
+#include <qohosjsscopedataowner.h>
 #include <qohosplugincore.h>
+#include <qohosqpaenums.h>
 #include <qohosutils.h>
 #include <render/qohoswindowproxydatafactory.h>
 #include <render/qxcomponent.h>
@@ -35,17 +37,17 @@ QT_BEGIN_NAMESPACE
 class QOhosWindowProxy final
 {
 public:
-    using WindowEventType = QtOhos::enums::ohos::window::WindowEventType;
+    using WindowEventType = QtOhosQpa::enums::ohos::window::WindowEventType;
 
-    using WindowStatusType = QtOhos::enums::ohos::window::WindowStatusType;
+    using WindowStatusType = QtOhosQpa::enums::ohos::window::WindowStatusType;
 
-    using AvoidAreaType = QtOhos::enums::ohos::window::AvoidAreaType;
+    using AvoidAreaType = QtOhosQpa::enums::ohos::window::AvoidAreaType;
 
-    using RectChangeReason = QtOhos::enums::ohos::window::RectChangeReason;
+    using RectChangeReason = QtOhosQpa::enums::ohos::window::RectChangeReason;
 
-    using MaximizePresentation = QtOhos::enums::ohos::window::MaximizePresentation;
+    using MaximizePresentation = QtOhosQpa::enums::ohos::window::MaximizePresentation;
 
-    using ModalityType = QtOhos::enums::ohos::window::ModalityType;
+    using ModalityType = QtOhosQpa::enums::ohos::window::ModalityType;
 
     struct WindowEvent
     {
@@ -115,7 +117,7 @@ public:
         std::optional<bool> focusOnShow;
     };
 
-    using SupportWindowMode = QtOhos::enums::ohos::bundle::bundleManager::SupportWindowMode;
+    using SupportWindowMode = QtOhosQpa::enums::ohos::bundle::bundleManager::SupportWindowMode;
 
     struct WindowCallbacks
     {
@@ -183,7 +185,7 @@ public:
     void showWindow(const ShowWindowOptions &options = ShowWindowOptions());
     void recover();
     void restore();
-    void maximize(MaximizePresentation maximizePresentation);
+    bool tryMaximize(MaximizePresentation maximizePresentation);
     void minimize();
     void setWindowLayoutFullScreen(bool isLayoutFullScreen);
     void setWindowSystemBarEnable(const QStringList &names);
@@ -208,23 +210,24 @@ public:
     std::shared_ptr<QOhosWindowProxy> createSubWindow(const SubWindowCreateInfo &createInfo);
 
     bool qtIsMainWindow() const;
+    bool isSubWindowMaximizeSupported() const;
     WindowLimits getWindowLimits() const;
     AvoidArea getWindowAvoidArea(AvoidAreaType type) const;
     std::shared_ptr<QXComponentNode> nodeXComponent() const;
     std::string qAbilityInstanceId() const;
+    QHarmonyJsObjectRef abilityObjectRef() const;
+    QHarmonyJsObjectRef jsWindowObjectRef() const;
 
     static std::vector<QArkUi::JsWindowId> queryWindowIdsByCoordinate(
         QOhosDisplayInfo::JsDisplayId displayId, const QPoint &queryLocation,
         std::uint32_t queryLimit = 0);
     static std::vector<QArkUi::JsWindowId> queryQtManagedWindowIdsByPredicate(
-        const std::function<bool(QtOhos::JsState &jsState, const QArkUi::JsWindowRef &)> &predicate);
+        const std::function<bool(QOhosJsState &jsState, const QArkUi::JsWindowRef &)> &predicate);
 
     std::optional<QOhosDisplayInfo::JsDisplayId> tryGetMainWindowJsDisplayId() const;
     void shiftAppWindowFocus(QOhosWindowProxy &targetProxy);
 
 private:
-    static std::shared_ptr<QOhosWindowProxy> create(QtOhos::JsState &jsState, QOhosWindowProxyData data);
-
     enum class EventHandlerFlagBits
     {
         allowCallWhenAbilityIsTerminating = 1 << 0,
@@ -233,19 +236,33 @@ private:
 
     struct JsScopeData : public std::enable_shared_from_this<JsScopeData>
     {
+        struct NonClientAreaEventsDispatcher
+        {
+            void onMouseEventFromArkUi(const QArkUi::MouseEvent &event) const;
+            void onTouchEventFromArkUi(const QArkUi::TouchEvent &event) const;
+
+            QOhosConsumer<NonClientAreaMouseEvent> mouseEventsConsumer;
+            QOhosConsumer<NonClientAreaTouchEvent> touchEventsConsumer;
+        };
+
+        JsScopeData();
         JsScopeData(
             WindowProxyType windowProxyType, QNapi::Reference<QNapi::Object> jsWindow,
             std::shared_ptr<void> optKeepAliveData,
             std::shared_ptr<QtOhos::QAbilityPeer> qAbilityPeer,
             QtOhos::QObjectThreadSafeRef owningQWindowRef);
+        JsScopeData(JsScopeData &&) = default;
+        JsScopeData &operator=(JsScopeData &&) = default;
         ~JsScopeData();
+        JsScopeData(const JsScopeData &) = delete;
+        JsScopeData &operator=(const JsScopeData &) = delete;
 
         std::shared_ptr<void> registerEventListener(
             const std::string &eventName,
             void (JsScopeData::*handleFunctions)(const QtOhos::CallbackInfo &),
             QFlags<EventHandlerFlagBits> eventHandlerFlags);
         std::shared_ptr<void> registerSubWindowCloseHandler(
-            QtOhos::JsState &jsState,
+            QOhosJsState &jsState,
             std::function<bool()> handler);
         void handleWindowEventCallback(const QtOhos::CallbackInfo &cbInfo);
         void handleWindowStatusCallback(const QtOhos::CallbackInfo &cbInfo);
@@ -258,19 +275,16 @@ private:
         void handleWindowDisplayIdChangeCallback(const QtOhos::CallbackInfo &cbInfo);
         void onWindowEvent(QtOhos::JsState &jsState, const WindowEvent &windowEvent);
         bool isWindowClosing() const;
-        void onMouseEventFromArkUi(const QArkUi::MouseEvent &event);
-        void onTouchEventFromArkUi(const QArkUi::TouchEvent &event);
 
-        WindowProxyType windowProxyType;
+        WindowProxyType windowProxyType = {};
         std::shared_ptr<WindowCallbacks> windowCallbackReceiver;
-        bool windowDestroyedFromSystem;
+        bool windowDestroyedFromSystem = false;
         std::shared_ptr<void> optKeepAliveData;
         std::shared_ptr<QtOhos::QAbilityPeer> qAbilityPeer;
+        std::shared_ptr<NonClientAreaEventsDispatcher> nonClientAreaEventsDispatcher;
         std::shared_ptr<void> m_windowFrameMouseFilterHandle;
         std::shared_ptr<void> m_windowFrameTouchFilterHandle;
         std::shared_ptr<void> m_eventListenersHandle;
-        QOhosConsumer<NonClientAreaMouseEvent> nonClientAreaMouseEventConsumer;
-        QOhosConsumer<NonClientAreaTouchEvent> nonClientAreaTouchEventConsumer;
         std::shared_ptr<QArkUi::JsWindowRef> jsWindowRef;
     };
 
@@ -281,7 +295,20 @@ private:
         QFlags<EventHandlerFlagBits> eventHandlerFlags;
     };
 
-    QOhosWindowProxy(QOhosWindowProxyData data);
+    struct JsThreadInitResult
+    {
+        WindowProxyType windowProxyType;
+        bool subWindowMaximizeSupported;
+        std::shared_ptr<QXComponentNode> nodeXComponent;
+        std::string qAbilityInstanceId;
+        QHarmonyJsObjectRef abilityObjectRef;
+        QHarmonyJsObjectRef jsWindowObjectRef;
+        std::shared_ptr<void> jsWindowRegistrationHandle;
+    };
+
+    QOhosWindowProxy(
+        const std::function<void(QtOhos::JsState &, QOhosConsumer<QtOhos::JsState &, QOhosWindowProxyData>)> &makeWindowProxyDataInJsThread);
+    JsThreadInitResult initInJsThread(QtOhos::JsState &jsState, QOhosWindowProxyData windowProxyData);
 
     std::shared_ptr<void> registerSubWindowCloseHandler(
         std::function<void()> handler,
@@ -289,10 +316,14 @@ private:
 
     static const EventHandlerDescriptor eventHandlerDescriptors[];
 
-    std::shared_ptr<JsScopeData> m_jsScopeData;
+    QtOhos::JsScopeDataOwner<JsScopeData> m_jsScopeData;
     WindowProxyType m_windowProxyType;
+    bool m_subWindowMaximizeSupported;
     std::shared_ptr<QXComponentNode> m_nodeXComponent;
     std::string m_qAbilityInstanceId;
+    QHarmonyJsObjectRef m_abilityObjectRef;
+    QHarmonyJsObjectRef m_jsWindowObjectRef;
+    std::shared_ptr<void> m_jsWindowRegistrationHandle;
     std::shared_ptr<void> m_subWindowCloseRegistrationHandle;
     std::shared_ptr<void> m_qtWindowCallbacksReceiverHandle;
     std::shared_ptr<void> m_qtNonClientAreaMouseWindowCallbackReceiverHandle;

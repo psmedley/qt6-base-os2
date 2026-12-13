@@ -209,16 +209,28 @@ namespace QtAndroid
                 "notifyObjectFocus", accessibilityObjectId);
     }
 
-    void notifyValueChanged(uint accessibilityObjectId, jstring value)
+    void notifyObjectDestroyed(uint accessibilityObjectId, uint parentObjectId)
     {
         m_backendRegister->callInterface<QtJniTypes::QtAccessibilityInterface, void>(
-                "notifyValueChanged", accessibilityObjectId, value);
+                "notifyObjectDestroyed", accessibilityObjectId, parentObjectId);
     }
 
-    void notifyDescriptionOrNameChanged(uint accessibilityObjectId, const QString &value)
+    void notifyObjectCreated(uint parentObjectId)
     {
         m_backendRegister->callInterface<QtJniTypes::QtAccessibilityInterface, void>(
-                "notifyDescriptionOrNameChanged", accessibilityObjectId, value);
+                "notifyObjectCreated", parentObjectId);
+    }
+
+    void notifyValueChanged(uint accessibilityObjectId)
+    {
+        m_backendRegister->callInterface<QtJniTypes::QtAccessibilityInterface, void>(
+                "notifyValueChanged", accessibilityObjectId);
+    }
+
+    void notifyDescriptionOrNameChanged(uint accessibilityObjectId)
+    {
+        m_backendRegister->callInterface<QtJniTypes::QtAccessibilityInterface, void>(
+                "notifyDescriptionOrNameChanged", accessibilityObjectId);
     }
 
     void notifyScrolledEvent(uint accessibilityObjectId)
@@ -602,7 +614,7 @@ static void handleLayoutSizeChanged(JNIEnv * /*env*/, jclass /*clazz*/,
     const QRect availableGeometry(0, 0, availableWidth, availableHeight);
     if (m_androidPlatformIntegration)
         m_androidPlatformIntegration->setAvailableGeometry(availableGeometry);
-    else if (QAndroidPlatformScreen::defaultAvailableGeometry().isNull())
+    else
         QAndroidPlatformScreen::defaultAvailableGeometry() = availableGeometry;
 }
 Q_DECLARE_JNI_NATIVE_METHOD(handleLayoutSizeChanged)
@@ -626,7 +638,7 @@ static void updateApplicationState(JNIEnv */*env*/, jobject /*thiz*/, jint state
     if (!m_androidPlatformIntegration)
         return;
 
-    if (state <= Qt::ApplicationInactive) {
+    if (state != Qt::ApplicationActive) {
         // NOTE: sometimes we will receive two consecutive suspended notifications,
         // In the second suspended notification, QWindowSystemInterface::flushWindowSystemEvents()
         // will deadlock since the dispatcher has been stopped in the first suspended notification.

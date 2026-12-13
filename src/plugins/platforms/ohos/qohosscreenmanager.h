@@ -12,6 +12,7 @@
 #include <optional>
 #include <qarkui/displaymanager.h>
 #include <qohosdisplayinfo.h>
+#include <qohosjsscopedataowner.h>
 #include <qohosplatformscreen.h>
 #include <vector>
 
@@ -55,7 +56,12 @@ private:
     QOhosPlatformScreenHolder *platformScreenHolderForDisplayIdOrNull(QOhosDisplayInfo::JsDisplayId displayId) const;
     void rebuildScreenList(std::vector<QOhosDisplayInfo> updatedScreenList);
 
-    std::shared_ptr<QArkUi::QOhosDisplayManager> m_jsScopeData;
+    struct JsScopeData
+    {
+        std::shared_ptr<QArkUi::QOhosDisplayManager> displayManager;
+    };
+
+    QtOhos::JsScopeDataOwner<JsScopeData> m_jsScopeData;
     std::vector<std::unique_ptr<QOhosPlatformScreenHolder>> m_displays;
 };
 

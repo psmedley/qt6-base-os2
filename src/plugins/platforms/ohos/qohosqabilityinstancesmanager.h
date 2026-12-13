@@ -34,8 +34,8 @@ public:
     };
 
     virtual QNapi::Promise handleCloseRequestFromSystem(
-        JsState &jsState, const std::string &logContextStr, CloseAbilityRequestSource requestSource,
-        std::function<QNapi::Value(JsState &, CloseAbilityRequestResolution)> promiseValueFactory) = 0;
+        QOhosJsState &jsState, const std::string &logContextStr, CloseAbilityRequestSource requestSource,
+        std::function<QNapi::Value(QOhosJsState &, CloseAbilityRequestResolution)> promiseValueFactory) = 0;
 
     virtual void handleOnContinueRequestFromSystem(
         JsState &jsState, QNapi::Object wantParamsObj,
@@ -45,16 +45,25 @@ protected:
     QUiAbilityPeerBackend();
 };
 
+struct QAbilityInfo
+{
+    std::string name;
+    std::string bundleName;
+    std::string moduleName;
+};
+
 struct QAbilityInstancesManager
 {
 public:
     virtual ~QAbilityInstancesManager();
 
+    static QAbilityInstancesManager &instance(QOhosJsState &jsState);
+
     static bool isQtInternalWantFromThisProcess(QNapi::Object want);
 
     static void setLaunchParamOnAbilityObject(JsState &jsState, QNapi::Object ability, QNapi::Object launchParam);
 
-    virtual std::shared_ptr<QAbilityEngine> abilityEngine() = 0;
+    static QAbilityInfo readAbilityInfo(const QNapi::Object &ability);
 
     virtual bool isWantFromThisApp(QNapi::Object appQAbility, QNapi::Object want) const = 0;
 
@@ -63,7 +72,8 @@ public:
 
     virtual std::optional<std::string> pendingAutoStartedInstanceId() const = 0;
 
-    virtual void registerPendingAutoStartedInstance() = 0;
+    virtual void registerPendingAutoStartedInstance(
+        std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> startupNotifyFunc) = 0;
 
     virtual void startNewInstance(
         QNapi::Object baseQAbility, QObjectThreadSafeRef qwindow,
@@ -77,10 +87,6 @@ public:
 protected:
     QAbilityInstancesManager();
 };
-
-std::shared_ptr<QAbilityInstancesManager> makeQAbilityInstancesManager(
-    std::shared_ptr<QAbilityEngine> abilityEngine,
-    std::function<void(JsState &, std::shared_ptr<QAbilityPeer>)> autoStartedInstanceStartupNotifyFunc);
 
 }
 

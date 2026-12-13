@@ -5,13 +5,15 @@
 #define QOHOSINPUTCONTEXT_H
 
 #include <optional>
-#include <qohosenums.h>
 #include <qohosinputmethodproxy.h>
-#include <qohosplugincore.h>
+#include <qohosjsscopedataowner.h>
+#include <qohosqpaenums.h>
 #include <qpa/qplatforminputcontext.h>
 #include <qpa/qwindowsysteminterface.h>
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/qglobal.h>
+#include <QtCore/qpointer.h>
+#include <QtCore/qsharedpointer.h>
 
 QT_BEGIN_NAMESPACE
 
@@ -22,13 +24,13 @@ class QOhosInputContext: public QPlatformInputContext
     Q_OBJECT
 
 public:
-    using RequestKeyboardReason = QtOhos::enums::ohos::inputMethod::RequestKeyboardReason;
+    using RequestKeyboardReason = QtOhosQpa::enums::ohos::inputMethod::RequestKeyboardReason;
 
-    using TextInputType = QtOhos::enums::ohos::inputMethod::TextInputType;
+    using TextInputType = QtOhosQpa::enums::ohos::inputMethod::TextInputType;
 
-    using EnterKeyType = QtOhos::enums::ohos::inputMethod::EnterKeyType;
+    using EnterKeyType = QtOhosQpa::enums::ohos::inputMethod::EnterKeyType;
 
-    using Direction = QtOhos::enums::ohos::inputMethod::Direction;
+    using Direction = QtOhosQpa::enums::ohos::inputMethod::Direction;
 
     QOhosInputContext();
     ~QOhosInputContext();
@@ -61,6 +63,12 @@ private:
         std::shared_ptr<void> imControllerCallbacksHandle;
     };
 
+    struct PreviewReplaceRange
+    {
+        int from = 0;
+        int length = 0;
+    };
+
     void setImConnectionState(ImConnectionState requestedState);
     void setImConnectionStateImpl(ImConnectionState requestedState);
     void dispatchRequestedImStateChange(ImConnectionState requestedState);
@@ -78,7 +86,7 @@ private:
     void handleFocusInEvent(QObject *obj, QFocusEvent *event);
 
     void sendInsertedTextToQt(const std::string &textToInsert);
-    void sendInsertedPreviewTextToQt(std::string previewText);
+    void sendInsertedPreviewTextToQt(std::string previewText, int start, int end);
     void sendFocusObjectInputMethodEvent(QInputMethodEvent *event);
     void sendCursorMoveToQt(QOhosInputContext::Direction direction);
     void sendFocusObjectFunctionalKeyEvent(Qt::Key key, const QString &keyText = {}, int repeatCount = 1);
@@ -105,11 +113,12 @@ private:
     Qt::InputMethodHints m_qtInputMethodHints;
     Qt::EnterKeyType m_qtEnterKeyType;
 
-    std::shared_ptr<JsScopeData> m_jsScopeData;
+    QtOhos::JsScopeDataOwner<JsScopeData> m_jsScopeData;
     std::shared_ptr<QOhosInputMethodProxy> m_imProxy;
 
     QPointer<QObject> m_focusObject;
     QString m_pendingPreeditText;
+    PreviewReplaceRange m_previewReplaceRange;
 };
 
 QT_END_NAMESPACE

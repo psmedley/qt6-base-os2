@@ -162,6 +162,14 @@
     Note that the result types above are not QFuture objects, but real result
     types (in this case, QList<QImage> and QImage).
 
+//! [thread-pool-sharing-note]
+    \note A single operation can occupy every thread in its thread pool, delaying
+    other work using the same pool. Overloads without a QThreadPool argument use
+    QThreadPool::globalInstance(), which is shared with other parts of the
+    application and Qt itself. Prefer a dedicated QThreadPool when other work
+    needs to run concurrently.
+//! [thread-pool-sharing-note]
+
     \section1 Optimize includes
 
     If you include the \c <QtConcurrent> header, the entire Qt Concurrent
@@ -350,6 +358,8 @@
     The \a function takes a reference to the item, so that any modifications done to the item
     will appear in \a sequence.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -359,6 +369,8 @@
     Calls \a function once for each item in \a sequence. The \a function takes
     a reference to the item, so that any modifications done to the item
     will appear in \a sequence.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -371,6 +383,8 @@
     The \a function takes a reference to the item, so that any modifications
     done to the item will appear in the sequence which the iterators belong to.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -380,6 +394,8 @@
     Calls \a function once for each item from \a begin to \a end. The
     \a function takes a reference to the item, so that any modifications
     done to the item will appear in the sequence which the iterators belong to.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -392,6 +408,8 @@
     threads taken from the QThreadPool \a pool. You can use QFuture::const_iterator or
     QFutureIterator to iterate through the results.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -401,6 +419,8 @@
     Calls \a function once for each item in \a sequence and returns a future
     with each mapped item as a result. You can use QFuture::const_iterator or
     QFutureIterator to iterate through the results.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -413,6 +433,8 @@
     threads taken from the QThreadPool \a pool. You can use
     QFuture::const_iterator or QFutureIterator to iterate through the results.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -422,6 +444,8 @@
     Calls \a function once for each item from \a begin to \a end and returns a
     future with each mapped item as a result. You can use
     QFuture::const_iterator or QFutureIterator to iterate through the results.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -437,6 +461,8 @@
     time will call \a reduceFunction. The order in which \a reduceFunction is
     called is determined by \a reduceOptions.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -449,6 +475,8 @@
     Note that while \a mapFunction is called concurrently, only one thread at a
     time will call \a reduceFunction. The order in which \a reduceFunction is
     called is determined by \a reduceOptions.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -467,6 +495,8 @@
     time will call \a reduceFunction. The order in which \a reduceFunction is
     called is determined by \a reduceOptions.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -482,6 +512,8 @@
     Note that while \a mapFunction is called concurrently, only one thread at a
     time will call \a reduceFunction. The order in which \a reduceFunction is
     called is determined by \a reduceOptions.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -499,6 +531,8 @@
 
     \note QtConcurrent::OrderedReduce results in the ordered reduction.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -513,6 +547,8 @@
     \a reduceFunction is called is undefined.
 
     \note QtConcurrent::OrderedReduce results in the ordered reduction.
+
+    \include qtconcurrentfilter.cpp null-global-pool
 
     \sa {Concurrent Map and Map-Reduce}
 */
@@ -533,6 +569,8 @@
 
     \note QtConcurrent::OrderedReduce results in the ordered reduction.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -551,6 +589,8 @@
 
     \note QtConcurrent::OrderedReduce results in the ordered reduction.
 
+    \include qtconcurrentfilter.cpp null-global-pool
+
     \sa {Concurrent Map and Map-Reduce}
 */
 
@@ -564,6 +604,8 @@
 
     \note This function will block until all items in the sequence have been processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa map(), {Concurrent Map and Map-Reduce}
 */
 
@@ -575,6 +617,8 @@
   will appear in \a sequence.
 
   \note This function will block until all items in the sequence have been processed.
+
+  \include qtconcurrentfilter.cpp null-global-pool
 
   \sa map(), {Concurrent Map and Map-Reduce}
 */
@@ -590,6 +634,8 @@
     \note This function will block until the iterator reaches the end of the
     sequence being processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa map(), {Concurrent Map and Map-Reduce}
 */
 
@@ -603,6 +649,8 @@
   \note This function will block until the iterator reaches the end of the
   sequence being processed.
 
+  \include qtconcurrentfilter.cpp null-global-pool
+
   \sa map(), {Concurrent Map and Map-Reduce}
 */
 
@@ -615,6 +663,8 @@
 
     \note This function will block until all items in the sequence have been processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa mapped(), {Concurrent Map and Map-Reduce}
 */
 
@@ -625,6 +675,8 @@
   the results. The type of the results will match the type returned by the MapFunctor.
 
   \note This function will block until all items in the sequence have been processed.
+
+  \include qtconcurrentfilter.cpp null-global-pool
 
   \sa mapped(), {Concurrent Map and Map-Reduce}
 */
@@ -644,6 +696,8 @@
     \note This function will block until the iterator reaches the end of the
     sequence being processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa mapped(), {Concurrent Map and Map-Reduce}
 */
 
@@ -661,6 +715,8 @@
   \note This function will block until the iterator reaches the end of the
   sequence being processed.
 
+  \include qtconcurrentfilter.cpp null-global-pool
+
   \sa mapped(), {Concurrent Map and Map-Reduce}
 */
 
@@ -677,6 +733,8 @@
 
     \note This function will block until all items in the sequence have been processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa mapped(), {Concurrent Map and Map-Reduce}
 */
 
@@ -691,6 +749,8 @@
   called is determined by \a reduceOptions.
 
   \note This function will block until all items in the sequence have been processed.
+
+  \include qtconcurrentfilter.cpp null-global-pool
 
   \sa mapped(), {Concurrent Map and Map-Reduce}
 */
@@ -711,6 +771,8 @@
 
     \note This function will block until all items in the sequence have been processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa mapped(), {Concurrent Map and Map-Reduce}
 */
 
@@ -729,6 +791,8 @@
 
   \note This function will block until all items in the sequence have been processed.
 
+  \include qtconcurrentfilter.cpp null-global-pool
+
   \sa mapped(), {Concurrent Map and Map-Reduce}
 */
 
@@ -746,6 +810,8 @@
     \note This function will block until the iterator reaches the end of the
     sequence being processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa blockingMappedReduced(), {Concurrent Map and Map-Reduce}
 */
 
@@ -761,6 +827,8 @@
 
   \note This function will block until the iterator reaches the end of the
   sequence being processed.
+
+  \include qtconcurrentfilter.cpp null-global-pool
 
   \sa blockingMappedReduced(), {Concurrent Map and Map-Reduce}
 */
@@ -782,6 +850,8 @@
     \note This function will block until the iterator reaches the end of the
     sequence being processed.
 
+    \include qtconcurrentfilter.cpp null-pool
+
     \sa blockingMappedReduced(), {Concurrent Map and Map-Reduce}
 */
 
@@ -800,6 +870,8 @@
 
   \note This function will block until the iterator reaches the end of the
   sequence being processed.
+
+  \include qtconcurrentfilter.cpp null-global-pool
 
   \sa blockingMappedReduced(), {Concurrent Map and Map-Reduce}
 */

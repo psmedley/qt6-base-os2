@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include "qohossystemtrayicon.h"
-#include "qohosenums.h"
 #include "qohosjsutils.h"
 #include "qohospixelmapconversions.h"
+#include "qohosqpaenums.h"
 #include "qohosstatusbarmenu.h"
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/qdatetime.h>
 #include <QtCore/qobject.h>
 #include <QtGui/private/qhighdpiscaling_p.h>
@@ -15,8 +16,10 @@
 #include <QtGui/qpa/qplatformmenu.h>
 #include <QtGui/qscreen.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <optional>
-#include <qohosplugincore.h>
+#include <qohosjsscopedataowner.h>
 
 QT_BEGIN_NAMESPACE
 
@@ -30,34 +33,98 @@ const auto trayIconGeometry = QRect(0, 0, 24, 24);
 
 const auto notificationIconSize = QSize(128,128);
 
+QNapi::Promise makeRejectedPromise(napi_env env, QNapi::Value rejectValue)
+{
+    auto deferred = Napi::Promise::Deferred::New(env);
+    deferred.Reject(rejectValue);
+    return deferred.Promise();
+}
+
+QNapi::Promise makePromiseResolvedAfter(QOhosJsState &jsState, std::chrono::milliseconds delay)
+{
+    auto deferred = Napi::Promise::Deferred::New(jsState.env());
+    QtOhos::setJsTimeout(
+        jsState,
+        [deferred](const QOhosCallbackInfo &cbInfo) {
+            deferred.Resolve(cbInfo.Env().Undefined());
+        },
+        delay);
+
+    return deferred.Promise();
+}
+
+QNapi::Promise callToPromiseOrRejectOnThrow(
+    QOhosJsState &jsState, const std::function<QNapi::Promise(QOhosJsState &)> &func)
+{
+    try {
+        return func(jsState);
+    } catch (const Napi::Error &error) {
+        return makeRejectedPromise(jsState.env(), error.Value());
+    }
+}
+
+QNapi::Promise callWithStatusBarManagerThrottlingRetry(
+    QOhosJsState &jsState, std::function<QNapi::Promise(QOhosJsState &)> call)
+{
+    auto callAttemptPromise = callToPromiseOrRejectOnThrow(jsState, call);
+
+    return callAttemptPromise.onCatch(
+        [call = std::move(call)](const QOhosCallbackInfo &cbInfo) mutable {
+            auto rejectedValue = cbInfo.getFirstArg<QNapi::Value>(Q_FUNC_INFO);
+
+            constexpr std::int64_t tooFrequentApiCallsErrorCode = 1010710003;
+            constexpr auto throttlingWindow = std::chrono::milliseconds(20);
+
+            if (QtOhos::tryExtractErrorInfoFromJsError(rejectedValue).optCode != tooFrequentApiCallsErrorCode)
+                return makeRejectedPromise(cbInfo.Env(), rejectedValue);
+
+            return makePromiseResolvedAfter(cbInfo.jsState(), throttlingWindow)
+                .onThen(
+                    [call = std::move(call)](const QOhosCallbackInfo &cbInfo) {
+                        return callToPromiseOrRejectOnThrow(cbInfo.jsState(), call);
+                    });
+        });
+}
+
 std::string applyWorkaroundForEmptyHoverTips(const std::string &hoverTips)
 {
     return !hoverTips.empty() ? hoverTips : " ";
 }
 
-std::function<QNapi::Array(QtOhos::JsState &)> makeEmptyJsArrayFactory()
+std::function<QNapi::Array(QOhosJsState &)> makeEmptyJsArrayFactory()
 {
-    return [](QtOhos::JsState &jsState) {
+    return [](QOhosJsState &jsState) {
         return QNapi::Array::New(jsState.env());
     };
 }
 
-QNapi::Object getContextForStatusBarManager(QtOhos::JsState &jsState)
+std::optional<QNapi::Object> tryGetContextForStatusBarManager(QOhosJsState &jsState)
 {
     auto optQAbility = jsState.defaultQAbility();
-    if (!optQAbility)
-        qOhosReportFatalErrorAndAbort("%s: no default Ability instance", Q_FUNC_INFO);
+    if (!optQAbility) {
+        qOhosPrintfWarning("%s: no default Ability instance", Q_FUNC_INFO);
+        return std::nullopt;
+    }
 
     return optQAbility->eval<QNapi::Object>("context");
 }
 
+QNapi::Object getContextForStatusBarManager(QOhosJsState &jsState)
+{
+    auto optContext = tryGetContextForStatusBarManager(jsState);
+    if (!optContext)
+        qOhosReportFatalErrorAndAbort("%s: no context for the status bar manager", Q_FUNC_INFO);
+
+    return *optContext;
+}
+
 std::shared_ptr<void> registerOhosIconLeftClickListener(
-    QtOhos::JsState &jsState, std::function<void()> leftClickListener)
+    QOhosJsState &jsState, std::function<void()> leftClickListener)
 {
     return registerQOhosOnOffMethodsBasedEventHandler(
         jsState.eval<QNapi::Object>("@kit.StatusBarExtensionKit.statusBarManager"),
         "statusBarIconClick",
-        [leftClickListener = std::move(leftClickListener)](const QtOhos::CallbackInfo &cbInfo) {
+        [leftClickListener = std::move(leftClickListener)](const QOhosCallbackInfo &cbInfo) {
             auto eventData = cbInfo.getFirstArg<QNapi::Object>(Q_FUNC_INFO);
             auto optIconClickType = QNapi::getOptionalPropOrEmpty<QNapi::String>(
                 QNapi::getOptionalPropOrEmpty<QNapi::Object>(eventData, "data"),
@@ -75,16 +142,26 @@ std::shared_ptr<void> registerOhosIconLeftClickListener(
         });
 }
 
-void removeIconFromOhosStatusBar(QtOhos::JsState &jsState)
+QNapi::Promise removeIconFromOhosStatusBar(QOhosJsState &jsState)
 {
+    auto optContext = tryGetContextForStatusBarManager(jsState);
+    if (!optContext) {
+        qOhosPrintfWarning(
+            "%s: no context for the status bar manager, skipping the removal of the icon",
+            Q_FUNC_INFO);
+        return QtOhos::makeResolvedPromise(jsState.env());
+    }
+
     jsState.eval(
         "@kit.StatusBarExtensionKit.statusBarManager.removeFromStatusBar(*)",
-        {getContextForStatusBarManager(jsState)});
+        {*optContext});
 
     qOhosPrintfDebug("%s: Successfully removed icon from status bar", Q_FUNC_INFO);
+
+    return QtOhos::makeResolvedPromise(jsState.env());
 }
 
-std::shared_ptr<void> addItemToOhosStatusBar(QtOhos::JsState &jsState, QNapi::Object statusBarItem)
+QNapi::Promise addItemToOhosStatusBar(QOhosJsState &jsState, QNapi::Object statusBarItem)
 {
     jsState.eval(
         "@kit.StatusBarExtensionKit.statusBarManager.addToStatusBar(*)",
@@ -92,19 +169,16 @@ std::shared_ptr<void> addItemToOhosStatusBar(QtOhos::JsState &jsState, QNapi::Ob
 
     qOhosPrintfDebug("%s: Successfully added icon to status bar [Statusbar] ", Q_FUNC_INFO);
 
-    return QtOhos::makeDestroyNotifier(
-        []() {
-            QtOhos::runInJsThreadAndWait(&removeIconFromOhosStatusBar, Q_FUNC_INFO);
-        });
+    return QtOhos::makeResolvedPromise(jsState.env());
 }
 
-void updateOhosStatusBarIcon(QtOhos::JsState &jsState, QNapi::Object iconData)
+QNapi::Promise updateOhosStatusBarIcon(QOhosJsState &jsState, QNapi::Object iconData)
 {
     qOhosPrintfDebug("%s", Q_FUNC_INFO);
 
     if (iconData.IsEmpty()) {
         qOhosPrintfError("%s: Icon data is empty", Q_FUNC_INFO);
-        return;
+        return QtOhos::makeResolvedPromise(jsState.env());
     }
 
     jsState.eval(
@@ -112,19 +186,30 @@ void updateOhosStatusBarIcon(QtOhos::JsState &jsState, QNapi::Object iconData)
         {getContextForStatusBarManager(jsState), iconData});
 
     qOhosPrintfDebug("%s: Successfully updated status bar icon", Q_FUNC_INFO);
+
+    return QtOhos::makeResolvedPromise(jsState.env());
 }
 
-void updateOhosStatusBarMenu(QtOhos::JsState &jsState, QNapi::Array statusBarGroupMenus)
+QNapi::Promise updateOhosStatusBarHoverTips(QOhosJsState &jsState, const std::string &hoverTips)
+{
+    return jsState.evalToPromiseOrRejectOnThrow(
+        "@kit.StatusBarExtensionKit.statusBarManager.updateStatusBarHoverTips(*)",
+        {getContextForStatusBarManager(jsState), applyWorkaroundForEmptyHoverTips(hoverTips)});
+}
+
+QNapi::Promise updateOhosStatusBarMenu(QOhosJsState &jsState, QNapi::Array statusBarGroupMenus)
 {
     jsState.eval(
         "@kit.StatusBarExtensionKit.statusBarManager.updateStatusBarMenu(*)",
         {getContextForStatusBarManager(jsState), statusBarGroupMenus});
 
     qOhosPrintfDebug("%s: Successfully updated status bar menu", Q_FUNC_INFO);
+
+    return QtOhos::makeResolvedPromise(jsState.env());
 }
 
 QNapi::Object makeJsStatusBarItem(
-    QtOhos::JsState &jsState, QNapi::Object statusBarIcon, const std::string &title,
+    QOhosJsState &jsState, QNapi::Object statusBarIcon, const std::string &title,
     QNapi::Array statusBarGroupMenus, std::optional<std::string> hoverTips)
 {
     auto *env = jsState.env();
@@ -163,14 +248,14 @@ QImage convertIconToScaledImage(
     return fallbackImage;
 }
 
-QNapi::Object makeJsPixelMapFromIcon(QtOhos::JsState &jsState, const QIcon &icon)
+QNapi::Object makeJsPixelMapFromIcon(QOhosJsState &jsState, const QIcon &icon)
 {
     const QSize iconSize(48, 48);
     return makeDisplayDensityScaledJsPixelMapFromQImage(
         jsState, convertIconToScaledImage(icon, iconSize, Qt::transparent));
 }
 
-QNapi::Object makeJsStatusBarIcon(QtOhos::JsState &jsState, const QIcon &icon)
+QNapi::Object makeJsStatusBarIcon(QOhosJsState &jsState, const QIcon &icon)
 {
     auto *env = jsState.env();
 
@@ -191,9 +276,9 @@ QNapi::Object makeJsStatusBarIcon(QtOhos::JsState &jsState, const QIcon &icon)
 }
 
 QNapi::Object makeJsNotificationContent(
-    QtOhos::JsState &jsState, const std::string &title, const std::string &text)
+    QOhosJsState &jsState, const std::string &title, const std::string &text)
 {
-    using ContentType = QtOhos::enums::ohos::notificationManager::ContentType;
+    using ContentType = QtOhosQpa::enums::ohos::notificationManager::ContentType;
 
     return QNapi::makeObject(
         jsState.env(),
@@ -212,7 +297,7 @@ QNapi::Object makeJsNotificationContent(
 }
 
 QNapi::Object makeJsNotificationRequest(
-    QtOhos::JsState &jsState, const std::string &title, const std::string &content,
+    QOhosJsState &jsState, const std::string &title, const std::string &content,
     const QIcon &icon, std::optional<int> optAutoDeletedDelayMs)
 {
     auto iconPixelMap = makeDisplayDensityScaledJsPixelMapFromQImage(
@@ -259,18 +344,17 @@ private:
 
     struct JsScopeData
     {
-        std::shared_ptr<void> m_statusBarItemHandle;
         std::shared_ptr<void> m_iconLeftClickListenerHandle;
     };
 
-    std::shared_ptr<JsScopeData> m_jsScopeData;
+    std::optional<QtOhos::JsScopeDataOwner<JsScopeData>> m_optJsScopeData;
 };
 
 QOhosSystemTrayIcon::QOhosSystemTrayIcon() = default;
 
 void QOhosSystemTrayIcon::init()
 {
-    if (m_jsScopeData)
+    if (m_optJsScopeData)
         return;
 
     auto jsStatusBarGroupMenusFactory =
@@ -279,30 +363,54 @@ void QOhosSystemTrayIcon::init()
             : makeEmptyJsArrayFactory();
 
     auto selfRef = QtOhos::makeQThreadSafeRef(this);
-    m_jsScopeData = QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &jsState) {
-            auto jsStatusBarIcon = makeJsStatusBarIcon(jsState, m_icon);
-            auto jsStatusBarGroupMenus = jsStatusBarGroupMenusFactory(jsState);
-            auto optHoverTipsString = qTransform(
-                m_optToolTip,
-                [](const auto &toolTip) {
-                    return toolTip.toStdString();
-                });
-            auto jsStatusBarItem = makeJsStatusBarItem(
-                jsState, jsStatusBarIcon, ohosSystemTrayItemTitle, jsStatusBarGroupMenus, optHoverTipsString);
-            return QtOhos::makeProxyWithJsThreadDeleter(
-                QtOhos::moveToSharedPtr(
-                    JsScopeData {
-                        .m_statusBarItemHandle = addItemToOhosStatusBar(jsState, jsStatusBarItem),
+    m_optJsScopeData.emplace();
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
+            callWithStatusBarManagerThrottlingRetry(
+                jsState,
+                [icon = m_icon, optToolTip = m_optToolTip, jsStatusBarGroupMenusFactory](
+                    QOhosJsState &jsState) {
+                    auto jsStatusBarIcon = makeJsStatusBarIcon(jsState, icon);
+                    auto jsStatusBarGroupMenus = jsStatusBarGroupMenusFactory(jsState);
+                    auto optHoverTipsString = qTransform(
+                        optToolTip,
+                        [](const auto &toolTip) {
+                            return toolTip.toStdString();
+                        });
+                    auto jsStatusBarItem = makeJsStatusBarItem(
+                        jsState, jsStatusBarIcon, ohosSystemTrayItemTitle, jsStatusBarGroupMenus,
+                        optHoverTipsString);
+
+                    return addItemToOhosStatusBar(jsState, jsStatusBarItem);
+                })
+            .onThen(
+                [this, selfRef, taskPromise = std::move(taskPromise)](const QOhosCallbackInfo &cbInfo) {
+                    **m_optJsScopeData = JsScopeData {
                         .m_iconLeftClickListenerHandle = registerOhosIconLeftClickListener(
-                            jsState,
+                            cbInfo.jsState(),
                             [selfRef]() {
                                 selfRef.visitInQtThreadIfAlive(
                                     [](auto &self) {
                                         Q_EMIT self.activated(QPlatformSystemTrayIcon::Trigger);
                                     });
                             }),
-                    }));
+                    };
+
+                    m_optJsScopeData->addAsyncCleanup(
+                        [](QOhosJsState &jsState, JsScopeData &, QOhosTaskPromise<> donePromise) {
+                            callWithStatusBarManagerThrottlingRetry(jsState, &removeIconFromOhosStatusBar)
+                            .onCatch(QtOhos::makeErrorLoggingJsCallback("remove system tray icon"))
+                            .onFinally(std::move(donePromise).makeChained(Q_FUNC_INFO));
+                        });
+
+                    taskPromise();
+                })
+            .onCatch(
+                [](const QOhosCallbackInfo &cbInfo) {
+                    QtOhos::logJsCallbackError(cbInfo, "Failed to set up the status bar item");
+                    qOhosReportFatalErrorAndAbort(
+                        "%s: failed to set up the status bar item", Q_FUNC_INFO);
+                });
         },
         Q_FUNC_INFO);
 
@@ -311,19 +419,25 @@ void QOhosSystemTrayIcon::init()
 
 void QOhosSystemTrayIcon::cleanup()
 {
-    m_jsScopeData.reset();
+    m_optJsScopeData.reset();
 }
 
 void QOhosSystemTrayIcon::updateIcon(const QIcon &icon)
 {
-    if (!m_jsScopeData)
+    if (!m_optJsScopeData)
         return;
 
     m_icon = icon;
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &jsState) {
-            updateOhosStatusBarIcon(jsState, makeJsStatusBarIcon(jsState, icon));
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
+            callWithStatusBarManagerThrottlingRetry(
+                jsState,
+                [icon](QOhosJsState &jsState) {
+                    return updateOhosStatusBarIcon(jsState, makeJsStatusBarIcon(jsState, icon));
+                })
+            .onCatch(QtOhos::makeErrorLoggingJsCallback("updateStatusBarIcon()"))
+            .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
 }
@@ -332,12 +446,14 @@ void QOhosSystemTrayIcon::updateToolTip(const QString &tooltip)
 {
     m_optToolTip = tooltip;
 
-    if (m_jsScopeData) {
-        QtOhos::invokeInJsThreadAndWaitForContinue(
-            [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
-                jsState.evalToPromiseOrRejectOnThrow(
-                    "@kit.StatusBarExtensionKit.statusBarManager.updateStatusBarHoverTips(*)",
-                    {getContextForStatusBarManager(jsState), applyWorkaroundForEmptyHoverTips(tooltip.toStdString())})
+    if (m_optJsScopeData) {
+        QOhosJsThreadGateway::invokeAndWaitForContinue(
+            [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
+                callWithStatusBarManagerThrottlingRetry(
+                    jsState,
+                    [tooltip](QOhosJsState &jsState) {
+                        return updateOhosStatusBarHoverTips(jsState, tooltip.toStdString());
+                    })
                 .onCatch(QtOhos::makeErrorLoggingJsCallback("updateStatusBarHoverTips()"))
                 .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
             },
@@ -354,8 +470,8 @@ void QOhosSystemTrayIcon::showMessage(
     const QString &title, const QString &msg, const QIcon &icon, MessageIcon iconType, int msecs)
 {
     Q_UNUSED(iconType);
-    QtOhos::invokeInJsThreadAndWaitForContinue(
-        [&](QtOhos::JsState &jsState, QOhosTaskPromise<> taskPromise) {
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
             auto notificationRequest = makeJsNotificationRequest(
                 jsState, title.toStdString(), msg.toStdString(), icon,
                 msecs > 0 ? std::optional(msecs) : std::nullopt);
@@ -389,7 +505,7 @@ void QOhosSystemTrayIcon::updateMenu(QPlatformMenu *menu)
 
     m_menu = menu;
 
-    if (!m_jsScopeData) {
+    if (!m_optJsScopeData) {
         qOhosPrintfDebug("%s: System tray not initialized yet", Q_FUNC_INFO);
         return;
     }
@@ -399,9 +515,15 @@ void QOhosSystemTrayIcon::updateMenu(QPlatformMenu *menu)
             ? static_cast<QOhosStatusBarMenu *>(m_menu)->makeJsStatusBarGroupMenusFactory()
             : makeEmptyJsArrayFactory();
 
-    QtOhos::runInJsThreadAndWait(
-        [&](QtOhos::JsState &jsState) {
-            updateOhosStatusBarMenu(jsState, jsStatusBarGroupMenusFactory(jsState));
+    QOhosJsThreadGateway::invokeAndWaitForContinue(
+        [&](QOhosJsState &jsState, QOhosTaskPromise<> taskPromise) {
+            callWithStatusBarManagerThrottlingRetry(
+                jsState,
+                [jsStatusBarGroupMenusFactory](QOhosJsState &jsState) {
+                    return updateOhosStatusBarMenu(jsState, jsStatusBarGroupMenusFactory(jsState));
+                })
+            .onCatch(QtOhos::makeErrorLoggingJsCallback("updateStatusBarMenu()"))
+            .onFinally(std::move(taskPromise).makeChained(Q_FUNC_INFO));
         },
         Q_FUNC_INFO);
 }

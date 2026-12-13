@@ -82,7 +82,7 @@ constexpr bool QtPrivate::isLatin1(QLatin1StringView) noexcept
 //
 int QStringView::compare(QLatin1StringView s, Qt::CaseSensitivity cs) const noexcept
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(s.m_size) && s.size() == 1)
         return compare(s.front(), cs);
 #endif
@@ -90,7 +90,7 @@ int QStringView::compare(QLatin1StringView s, Qt::CaseSensitivity cs) const noex
 }
 bool QStringView::startsWith(QLatin1StringView s, Qt::CaseSensitivity cs) const noexcept
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(s.m_size) && s.size() == 1)
         return startsWith(s.front(), cs);
 #endif
@@ -98,7 +98,7 @@ bool QStringView::startsWith(QLatin1StringView s, Qt::CaseSensitivity cs) const 
 }
 bool QStringView::endsWith(QLatin1StringView s, Qt::CaseSensitivity cs) const noexcept
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(s.m_size) && s.size() == 1)
         return endsWith(s.front(), cs);
 #endif
@@ -106,7 +106,7 @@ bool QStringView::endsWith(QLatin1StringView s, Qt::CaseSensitivity cs) const no
 }
 qsizetype QStringView::indexOf(QLatin1StringView s, qsizetype from, Qt::CaseSensitivity cs) const noexcept
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(s.m_size) && s.size() == 1)
         return indexOf(s.front(), from, cs);
 #endif
@@ -118,7 +118,7 @@ qsizetype QStringView::lastIndexOf(QLatin1StringView s, Qt::CaseSensitivity cs) 
 { return lastIndexOf(s, size(), cs); }
 qsizetype QStringView::lastIndexOf(QLatin1StringView s, qsizetype from, Qt::CaseSensitivity cs) const noexcept
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(s.m_size) && s.size() == 1)
         return lastIndexOf(s.front(), from, cs);
 #endif
@@ -126,7 +126,7 @@ qsizetype QStringView::lastIndexOf(QLatin1StringView s, qsizetype from, Qt::Case
 }
 qsizetype QStringView::count(QLatin1StringView s, Qt::CaseSensitivity cs) const
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(s.m_size) && s.size() == 1)
         return count(s.front(), cs);
 #endif
@@ -621,6 +621,7 @@ public:
         if constexpr (is_contiguous_iterator_v<InputIterator>) {
             const auto p = q20::to_address(first);
             const auto len = qsizetype(last - first);
+            Q_PRE(len >= 0); // cheap, so check
             if constexpr (IsL1C)
                 return assign(QLatin1StringView(reinterpret_cast<const char*>(p), len));
             else if constexpr (sizeof(V) == 4)
@@ -630,6 +631,8 @@ public:
         } else if constexpr (sizeof(V) == 4) { // non-contiguous iterator, feed data piecemeal
             resize(0);
             if constexpr (IsFwdIt) {
+                // This can't overflow for [first, last) a valid range:
+                // distance() < [addressable memory] / sizeof(V) - some ε (e.g.: this code)
                 const qsizetype requiredCapacity = 2 * std::distance(first, last);
                 reserve(requiredCapacity);
             }

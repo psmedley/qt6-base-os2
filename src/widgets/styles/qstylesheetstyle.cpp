@@ -1,6 +1,7 @@
 // Copyright (C) 2016 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
-// Qt-Security score:critical reason:data-parser
+// Qt-Security score:significant
+// Qt-Security consideration: Despite of being a data parser, style sheet text is considered trusted input
 
 #include <qglobal.h>
 #include "qstylesheetstyle_p.h"
@@ -475,9 +476,10 @@ public:
     QRect paddingRect(const QRect &r) const;
     QRect contentsRect(const QRect &r) const;
 
-    enum { Margin = 1, Border = 2, Padding = 4, All=Margin|Border|Padding };
-    QRect boxRect(const QRect &r, int flags = All) const;
-    QSize boxSize(const QSize &s, int flags = All) const;
+    enum BoxFlag { Margin = 1, Border = 2, Padding = 4, All=Margin|Border|Padding };
+    Q_DECLARE_FLAGS(BoxFlags, BoxFlag)
+    QRect boxRect(const QRect &r, BoxFlags flags = BoxFlag::All) const;
+    QSize boxSize(const QSize &s, BoxFlags flags = BoxFlag::All) const;
     QRect originRect(const QRect &rect, Origin origin) const;
 
     QPainterPath borderClip(QRect rect);
@@ -1093,7 +1095,7 @@ QRect QRenderRule::contentsRect(const QRect& r) const
     return pr.adjusted(p[LeftEdge], p[TopEdge], -p[RightEdge], -p[BottomEdge]);
 }
 
-QRect QRenderRule::boxRect(const QRect& cr, int flags) const
+QRect QRenderRule::boxRect(const QRect &cr, BoxFlags flags) const
 {
     QRect r = cr;
     if (hasBox()) {
@@ -1113,7 +1115,7 @@ QRect QRenderRule::boxRect(const QRect& cr, int flags) const
     return r;
 }
 
-QSize QRenderRule::boxSize(const QSize &cs, int flags) const
+QSize QRenderRule::boxSize(const QSize &cs, BoxFlags flags) const
 {
     QSize bs = boxRect(QRect(QPoint(0, 0), cs), flags).size();
     if (cs.width() < 0) bs.setWidth(-1);
@@ -3454,7 +3456,7 @@ void QStyleSheetStyle::drawComplexControl(ComplexControl cc, const QStyleOptionC
                     }
                 }
 
-                handleSubRule.drawRule(p, handleSubRule.boxRect(hr, Margin));
+                handleSubRule.drawRule(p, handleSubRule.boxRect(hr, QRenderRule::BoxFlag::Margin));
             }
 
             if (slider->subControls & SC_SliderTickmarks) {
@@ -3486,7 +3488,7 @@ void QStyleSheetStyle::drawComplexControl(ComplexControl cc, const QStyleOptionC
                     continue;
                 QRenderRule subRule = renderRule(w, opt, layoutButton);
                 if (subRule.hasDrawable()) {
-                    QRect rect = subRule.boxRect(subControlRect(CC_MdiControls, opt, control, w), Margin);
+                    QRect rect = subRule.boxRect(subControlRect(CC_MdiControls, opt, control, w), QRenderRule::BoxFlag::Margin);
                     subRule.drawRule(p, rect);
                     QIcon icon = standardIcon(subControlIcon(layoutButton), opt);
                     icon.paint(p, subRule.contentsRect(rect), Qt::AlignCenter);
@@ -4182,7 +4184,7 @@ void QStyleSheetStyle::drawControl(ControlElement ce, const QStyleOption *opt, Q
 
     case CE_ProgressBarGroove:
         if (!rule.hasNativeBorder()) {
-            rule.drawRule(p, rule.boxRect(opt->rect, Margin));
+            rule.drawRule(p, rule.boxRect(opt->rect, QRenderRule::BoxFlag::Margin));
             return;
         }
         break;
@@ -4295,15 +4297,21 @@ void QStyleSheetStyle::drawControl(ControlElement ce, const QStyleOption *opt, Q
         if (const QStyleOptionSizeGrip *sgOpt = qstyleoption_cast<const QStyleOptionSizeGrip *>(opt)) {
             if (rule.hasDrawable()) {
                 rule.drawFrame(p, opt->rect);
-                p->save();
-                static constexpr int rotation[] = { 180, 270, 90, 0 };
-                if (rotation[sgOpt->corner]) {
+                int rotation = 0;
+                switch (sgOpt->corner) {
+                    case Qt::TopLeftCorner: rotation = 180; break;
+                    case Qt::TopRightCorner: rotation = 270; break;
+                    case Qt::BottomLeftCorner: rotation = 90; break;
+                    case Qt::BottomRightCorner: rotation = 0; break;
+                }
+                QPainterStateGuard psg(p, QPainterStateGuard::InitialState::NoSave);
+                if (rotation != 0) {
+                    psg.save();
                     p->translate(opt->rect.center());
-                    p->rotate(rotation[sgOpt->corner]);
+                    p->rotate(rotation);
                     p->translate(-opt->rect.center());
                 }
                 rule.drawImage(p, opt->rect);
-                p->restore();
             } else {
                 QStyleOptionSizeGrip sg(*sgOpt);
                 sg.rect = rule.contentsRect(opt->rect);
@@ -4627,13 +4635,13 @@ void QStyleSheetStyle::drawPrimitive(PrimitiveElement pe, const QStyleOption *op
             //the window style will draw the borders
             ParentStyle::drawPrimitive(pe, opt, p, w);
             if (!rule.background()->pixmap.isNull() || rule.hasImage()) {
-                rule.drawRule(p, rule.boxRect(opt->rect, QRenderRule::Margin).adjusted(1,1,-1,-1));
+                rule.drawRule(p, rule.boxRect(opt->rect, QRenderRule::BoxFlag::Margin).adjusted(1,1,-1,-1));
             }
             return;
         }
 #endif
         if (!rule.hasNativeBorder()) {
-            rule.drawRule(p, rule.boxRect(opt->rect, QRenderRule::Margin));
+            rule.drawRule(p, rule.boxRect(opt->rect, QRenderRule::BoxFlag::Margin));
             return;
         }
         break;
@@ -5369,7 +5377,7 @@ QSize QStyleSheetStyle::sizeFromContents(ContentsType ct, const QStyleOption *op
         }
         sz = rule.baseStyleCanDraw() ? baseStyle()->sizeFromContents(ct, opt, sz, w)
                                      : QWindowsStyle::sizeFromContents(ct, opt, sz, w);
-        return rule.boxSize(sz, Margin);
+        return rule.boxSize(sz, QRenderRule::BoxFlag::Margin);
 
     case CT_HeaderSection: {
             if (const QStyleOptionHeader *hdr = qstyleoption_cast<const QStyleOptionHeader *>(opt)) {
@@ -5871,45 +5879,46 @@ QRect QStyleSheetStyle::subControlRect(ComplexControl cc, const QStyleOptionComp
                 switch (sc) {
                 case SC_SpinBoxFrame:
                     return rule.borderRect(opt->rect);
-                case SC_SpinBoxEditField:
-                    {
-                        QRect r = rule.contentsRect(opt->rect);
+                case SC_SpinBoxEditField: {
+                    QRect r = rule.contentsRect(opt->rect);
+                    if (spin->buttonSymbols != QAbstractSpinBox::NoButtons) {
                         // Use the widest button on each side to determine edit field size.
-                        Qt::Alignment upAlign, downAlign;
-
-                        upAlign = upRule.hasPosition() ? upRule.position()->position
-                                : Qt::Alignment(Qt::AlignRight);
+                        Qt::Alignment upAlign =
+                                upRule.hasPosition() ? upRule.position()->position : Qt::AlignRight;
                         upAlign = resolveAlignment(opt->direction, upAlign);
+                        upAlign &= Qt::AlignLeft | Qt::AlignRight;
 
-                        downAlign = downRule.hasPosition() ? downRule.position()->position
-                                : Qt::Alignment(Qt::AlignRight);
+                        Qt::Alignment downAlign = downRule.hasPosition()
+                                ? downRule.position()->position
+                                : Qt::AlignRight;
                         downAlign = resolveAlignment(opt->direction, downAlign);
+                        downAlign &= Qt::AlignLeft | Qt::AlignRight;
 
-                        const bool hasButtons = (spin->buttonSymbols != QAbstractSpinBox::NoButtons);
+                        const QRect upRect = subControlRect(CC_SpinBox, opt, SC_SpinBoxUp, w);
+                        const QRect downRect = subControlRect(CC_SpinBox, opt, SC_SpinBoxDown, w);
 
-                        const QRect upRect = hasButtons
-                                ? subControlRect(CC_SpinBox, opt, SC_SpinBoxUp, w) : QRect(0,0,0,0);
-                        const QRect downRect = hasButtons
-                                ? subControlRect(CC_SpinBox, opt, SC_SpinBoxDown, w) : QRect(0,0,0,0);
-
-                        int cutLeft = 0;
-                        int cutRight = r.right();
-                        if (upAlign & Qt::AlignLeft && downAlign & Qt::AlignLeft) {
-                            cutLeft = qMax(upRect.x() + upRect.width(), downRect.x() + downRect.width());
-                        } else if (upAlign & Qt::AlignRight && downAlign & Qt::AlignRight) {
-                            cutRight = qMin(upRect.x(), downRect.x());
-                        } else if (upAlign & Qt::AlignLeft && downAlign & Qt::AlignRight) {
-                            cutLeft = upRect.x() + upRect.width();
-                            cutRight = downRect.x();
-                        } else if (upAlign & Qt::AlignRight && downAlign & Qt::AlignLeft) {
-                            cutLeft = downRect.x() + downRect.width();
-                            cutRight = upRect.x();
+                        int widestL = 0;
+                        int widestR = 0;
+                        if (upAlign & downAlign) {
+                            // both on same side
+                            int minX = std::min(upRect.left(), downRect.left());
+                            int maxX = std::max(upRect.right(), downRect.right());
+                            if (upAlign & Qt::AlignRight)
+                                r.setRight(minX);
+                            else
+                                r.setLeft(maxX);
+                        } else {
+                            // one on the right, one on the left
+                            widestL = qMax((upAlign & Qt::AlignLeft) ? upRect.width() : 0,
+                                           (downAlign & Qt::AlignLeft) ? downRect.width() : 0);
+                            widestR = qMax((upAlign & Qt::AlignRight) ? upRect.width() : 0,
+                                           (downAlign & Qt::AlignRight) ? downRect.width() : 0);
+                            r.setRight(r.right() - widestR);
+                            r.setLeft(r.left() + widestL);
                         }
-
-                        r.setRight(cutRight);
-                        r.setLeft(cutLeft);
-                        return r;
                     }
+                    return r;
+                }
                 case SC_SpinBoxDown:
                     if (downRuleMatch)
                         return positionRect(w, rule, downRule, PseudoElement_SpinBoxDownButton,

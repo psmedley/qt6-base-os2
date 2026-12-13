@@ -261,7 +261,11 @@ class QPSQLResultPrivate final : public QSqlResultPrivate
     Q_DECLARE_PUBLIC(QPSQLResult)
 public:
     Q_DECLARE_SQLDRIVER_PRIVATE(QPSQLDriver)
-    using QSqlResultPrivate::QSqlResultPrivate;
+
+    QPSQLResultPrivate(QSqlResult *q, const QSqlDriver *drv) : QSqlResultPrivate(q, drv)
+    {
+        qmarkNotationSupported = false;
+    }
 
     QString fieldSerial(qsizetype i) const override { return QString("$%1"_L1).arg(i + 1); }
     void deallocatePreparedStmt();
@@ -666,7 +670,7 @@ QVariant QPSQLResult::data(int i)
         const auto timeString(tzString.sliced(11));
         if (timeString.contains(u'-') || timeString.contains(u'+') || timeString.endsWith(u'Z'))
             return QDateTime::fromString(tzString, Qt::ISODate);
-        const auto utc = tzString.toString() + u'Z';
+        const QString utc = tzString.toString() + u'Z';
         return QVariant(QDateTime::fromString(utc, Qt::ISODate));
     }
 #else

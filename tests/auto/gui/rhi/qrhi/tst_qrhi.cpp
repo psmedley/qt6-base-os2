@@ -72,10 +72,14 @@ private slots:
     void resourceUpdateBatchBuffer();
     void resourceUpdateBatchRGBATextureUpload_data();
     void resourceUpdateBatchRGBATextureUpload();
+    void resourceUpdateBatchR8TextureUpload_data();
+    void resourceUpdateBatchR8TextureUpload();
     void resourceUpdateBatchRGBATextureCopy_data();
     void resourceUpdateBatchRGBATextureCopy();
     void resourceUpdateBatchRGBATextureMip_data();
     void resourceUpdateBatchRGBATextureMip();
+    void resourceUpdateBatchR8TextureMip_data();
+    void resourceUpdateBatchR8TextureMip();
     void resourceUpdateBatchTextureRawDataStride_data();
     void resourceUpdateBatchTextureRawDataStride();
     void resourceUpdateBatchTextureInvalidSizeAndStride_data();
@@ -101,6 +105,8 @@ private slots:
 
     void renderToTextureSimple_data();
     void renderToTextureSimple();
+    void frameEndBindsDefaultFramebuffer_data();
+    void frameEndBindsDefaultFramebuffer();
     void renderToTextureMip_data();
     void renderToTextureMip();
     void renderToTextureCubemapFace_data();
@@ -1013,8 +1019,9 @@ void tst_QRhi::nativeTexture()
     {
         auto image = VkImage(nativeTex.object);
         QVERIFY(image);
-        QCOMPARE_GE(nativeTex.layout, 1); // VK_IMAGE_LAYOUT_GENERAL
-        QCOMPARE_LE(nativeTex.layout, 8); // VK_IMAGE_LAYOUT_PREINITIALIZED
+        // A texture that has not been used in any way yet is still in the
+        // initial, UNDEFINED layout.
+        QCOMPARE(nativeTex.layout, int(VK_IMAGE_LAYOUT_UNDEFINED));
     }
         break;
 #endif
@@ -1197,9 +1204,6 @@ void tst_QRhi::resourceUpdateBatchBuffer()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing buffer resource updates");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     const int bufferSize = 23;
     const QByteArray a(bufferSize, 'A');
     const QByteArray b(bufferSize, 'B');
@@ -1306,9 +1310,6 @@ void tst_QRhi::resourceUpdateBatchRGBATextureUpload()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing texture resource updates");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage image(234, 123, QImage::Format_RGBA8888_Premultiplied);
     image.fill(Qt::red);
@@ -1515,6 +1516,57 @@ void tst_QRhi::resourceUpdateBatchRGBATextureUpload()
     }
 }
 
+void tst_QRhi::resourceUpdateBatchR8TextureUpload_data()
+{
+    rhiTestData();
+}
+
+void tst_QRhi::resourceUpdateBatchR8TextureUpload()
+{
+    QFETCH(QRhi::Implementation, impl);
+    QFETCH(QRhiInitParams *, initParams);
+
+    QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
+    if (!rhi)
+        QSKIP("QRhi could not be created, skipping testing texture resource updates");
+
+    if (!rhi->isTextureFormatSupported(QRhiTexture::R8))
+        QSKIP("R8 texture format not supported on this backend");
+
+    const int WIDTH = 4;
+    const int HEIGHT = 4;
+    // A value distinct from both 0x00 and 0xFF, so a readback that picks the wrong channel (e.g.
+    // alpha, which is defined to read back as 1.0 == 0xFF for a texture format with no alpha
+    // channel) is unambiguously wrong, not accidentally right.
+    const char RED_VALUE = 0x40;
+
+    QScopedPointer<QRhiTexture> texture(rhi->newTexture(QRhiTexture::R8, QSize(WIDTH, HEIGHT), 1,
+                                                        QRhiTexture::UsedAsTransferSource));
+    QVERIFY(texture->create());
+
+    const QByteArray data(WIDTH * HEIGHT, RED_VALUE);
+    QRhiResourceUpdateBatch *batch = rhi->nextResourceUpdateBatch();
+    QRhiTextureSubresourceUploadDescription subresDesc(data.constData(), data.size());
+    batch->uploadTexture(texture.data(),
+                         QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresDesc)));
+
+    QRhiReadbackResult readResult;
+    bool readCompleted = false;
+    readResult.completed = [&readCompleted] { readCompleted = true; };
+    batch->readBackTexture(texture.data(), &readResult);
+
+    QVERIFY(submitResourceUpdates(rhi.data(), batch));
+    QVERIFY(readCompleted);
+    QCOMPARE(readResult.format, QRhiTexture::R8);
+    QCOMPARE(readResult.pixelSize, QSize(WIDTH, HEIGHT));
+
+    // the Null backend does not render so skip the verification for that
+    if (impl == QRhi::Null)
+        return;
+
+    QCOMPARE(readResult.data, data);
+}
+
 void tst_QRhi::resourceUpdateBatchRGBATextureCopy_data()
 {
     rhiTestData();
@@ -1528,9 +1580,6 @@ void tst_QRhi::resourceUpdateBatchRGBATextureCopy()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing texture resource updates");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage red(256, 256, QImage::Format_RGBA8888_Premultiplied);
     red.fill(Qt::red);
@@ -1631,9 +1680,6 @@ void tst_QRhi::resourceUpdateBatchRGBATextureMip()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing texture resource updates");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
 
     QImage red(512, 512, QImage::Format_RGBA8888_Premultiplied);
     red.fill(Qt::red);
@@ -1685,6 +1731,72 @@ void tst_QRhi::resourceUpdateBatchRGBATextureMip()
     }
 }
 
+void tst_QRhi::resourceUpdateBatchR8TextureMip_data()
+{
+    rhiTestData();
+}
+
+void tst_QRhi::resourceUpdateBatchR8TextureMip()
+{
+    QFETCH(QRhi::Implementation, impl);
+    QFETCH(QRhiInitParams *, initParams);
+
+    QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
+    if (!rhi)
+        QSKIP("QRhi could not be created, skipping testing texture resource updates");
+
+    if (!rhi->isTextureFormatSupported(QRhiTexture::R8))
+        QSKIP("R8 texture format not supported on this backend");
+
+    const QSize baseSize(64, 64);
+    QScopedPointer<QRhiTexture> texture(
+            rhi->newTexture(QRhiTexture::R8, baseSize, 1,
+                            QRhiTexture::UsedAsTransferSource | QRhiTexture::MipMapped));
+    QVERIFY(texture->create());
+
+    const QByteArray data(baseSize.width() * baseSize.height(), 0x40);
+    QRhiResourceUpdateBatch *batch = rhi->nextResourceUpdateBatch();
+    QRhiTextureSubresourceUploadDescription subresDesc(data.constData(), data.size());
+    batch->uploadTexture(texture.data(),
+                         QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, subresDesc)));
+    QVERIFY(submitResourceUpdates(rhi.data(), batch));
+
+    const bool canReadNonBaseLevel = rhi->isFeatureSupported(QRhi::ReadBackNonBaseMipLevel);
+    const int levelCount = rhi->mipLevelsForSize(baseSize);
+    for (int level = 0; level < levelCount; ++level) {
+        QRhiReadbackDescription readDesc(texture.data());
+        readDesc.setLevel(level);
+        QRhiReadbackResult readResult;
+        bool readCompleted = false;
+        readResult.completed = [&readCompleted] { readCompleted = true; };
+
+        batch = rhi->nextResourceUpdateBatch();
+        batch->readBackTexture(readDesc, &readResult);
+        QVERIFY(submitResourceUpdates(rhi.data(), batch));
+        QVERIFY(readCompleted);
+
+        const QSize expectedSize = rhi->sizeForMipLevel(level, baseSize);
+        QCOMPARE(readResult.format, QRhiTexture::R8);
+        QCOMPARE(readResult.pixelSize, expectedSize);
+        QCOMPARE(readResult.data.size(), expectedSize.width() * expectedSize.height());
+
+        if (level > 0 && !canReadNonBaseLevel)
+            QCOMPARE(readResult.data.count('\0'), readResult.data.size());
+    }
+
+    // Level 0 always reads back for real; the Null backend only simulates content for RGBA8.
+    if (impl != QRhi::Null) {
+        QRhiReadbackResult readResult;
+        bool readCompleted = false;
+        readResult.completed = [&readCompleted] { readCompleted = true; };
+        batch = rhi->nextResourceUpdateBatch();
+        batch->readBackTexture(texture.data(), &readResult);
+        QVERIFY(submitResourceUpdates(rhi.data(), batch));
+        QVERIFY(readCompleted);
+        QCOMPARE(readResult.data, data);
+    }
+}
+
 void tst_QRhi::resourceUpdateBatchTextureRawDataStride_data()
 {
     rhiTestData();
@@ -1698,9 +1810,6 @@ void tst_QRhi::resourceUpdateBatchTextureRawDataStride()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing texture resource updates");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     const int WIDTH = 150;
     const int DATA_WIDTH = 180;
@@ -1759,9 +1868,6 @@ void tst_QRhi::resourceUpdateBatchTextureInvalidSizeAndStride()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing texture resource updates");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     // Raw data uploads where sourceSize() or dataStride() describe more data than
     // was actually provided, or where the destination region runs outside the
@@ -1935,9 +2041,6 @@ void tst_QRhi::resourceUpdateBatchBetweenFrames()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing resource updates");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage image(128, 128, QImage::Format_RGBA8888_Premultiplied);
     image.fill(Qt::red);
@@ -2140,9 +2243,6 @@ void tst_QRhi::renderToTextureSimple()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     const QSize outputSize(1920, 1080);
     QScopedPointer<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, outputSize, 1,
                                                         QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
@@ -2224,6 +2324,56 @@ void tst_QRhi::renderToTextureSimple()
         QCOMPARE_LT(redCount, blueCount);
     else
         QCOMPARE_GT(redCount, blueCount);
+}
+
+void tst_QRhi::frameEndBindsDefaultFramebuffer_data()
+{
+    rhiTestData();
+}
+
+void tst_QRhi::frameEndBindsDefaultFramebuffer()
+{
+    // A frame must not leave a non-default framebuffer bound: on OpenGL the
+    // leftover binding leaks into the present and into the next frame, which
+    // crashes the GL-on-Metal renderer on macOS when an offscreen frame's
+    // target lingers into a swapchain present (QTBUG-149985).
+    QFETCH(QRhi::Implementation, impl);
+    QFETCH(QRhiInitParams *, initParams);
+
+    QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
+    if (!rhi)
+        QSKIP("QRhi could not be created, skipping testing rendering");
+
+    const QSize outputSize(256, 256);
+    QScopedPointer<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, outputSize, 1,
+                                                        QRhiTexture::RenderTarget));
+    QVERIFY(texture->create());
+
+    QScopedPointer<QRhiTextureRenderTarget> rt(rhi->newTextureRenderTarget({ texture.data() }));
+    QScopedPointer<QRhiRenderPassDescriptor> rpDesc(rt->newCompatibleRenderPassDescriptor());
+    rt->setRenderPassDescriptor(rpDesc.data());
+    QVERIFY(rt->create());
+
+    // A pass that ends without a readback or resolve leaves its own framebuffer
+    // bound as the last framebuffer operation; only the end-of-frame handling
+    // restores the default one.
+    QRhiCommandBuffer *cb = nullptr;
+    QVERIFY(rhi->beginOffscreenFrame(&cb) == QRhi::FrameOpSuccess);
+    QVERIFY(cb);
+    cb->beginPass(rt.data(), Qt::blue, { 1.0f, 0 });
+    cb->endPass();
+    rhi->endOffscreenFrame();
+
+#ifdef TST_GL
+    if (impl == QRhi::OpenGLES2) {
+        QVERIFY(rhi->makeThreadLocalNativeContextCurrent());
+        QOpenGLContext *ctx = QOpenGLContext::currentContext();
+        QVERIFY(ctx);
+        GLint boundFbo = -1;
+        ctx->functions()->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFbo);
+        QCOMPARE(GLuint(boundFbo), ctx->defaultFramebufferObject());
+    }
+#endif
 }
 
 void tst_QRhi::renderToTextureMip_data()
@@ -2346,9 +2496,6 @@ void tst_QRhi::renderToTextureCubemapFace()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     const QSize outputSize(512, 512); // width must be same as height
     QScopedPointer<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, outputSize, 1,
@@ -2486,9 +2633,6 @@ void tst_QRhi::renderToTextureTextureArray()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     if (impl == QRhi::OpenGLES2 && isAndroidSwiftShader(rhi.get()))
         QSKIP("SwiftShader does not support this OpenGLES feature (QTBUG-132934)");
 
@@ -2608,9 +2752,6 @@ void tst_QRhi::renderToTextureTexturedQuad()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
@@ -2741,9 +2882,6 @@ void tst_QRhi::renderToTextureSampleWithSeparateTextureAndSampler()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
     QVERIFY(!inputImage.isNull());
@@ -2862,9 +3000,6 @@ void tst_QRhi::renderToTextureArrayOfTexturedQuad()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     if (impl == QRhi::OpenGLES2 && isAndroidSwiftShader(rhi.get()))
         QSKIP("SwiftShader does not support this OpenGLES feature (QTBUG-132934)");
@@ -3011,9 +3146,6 @@ void tst_QRhi::renderToTextureArrayOfSampledTextures()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     if (impl == QRhi::OpenGLES2 && isAndroidSwiftShader(rhi.get()))
         QSKIP("SwiftShader does not support this OpenGLES feature (QTBUG-132934)");
@@ -3163,9 +3295,6 @@ void tst_QRhi::renderToTextureTexturedQuadAndUniformBuffer()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
@@ -3367,9 +3496,6 @@ void tst_QRhi::renderToTextureTexturedQuadAllDynamicBuffers()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
@@ -3578,9 +3704,6 @@ void tst_QRhi::renderToTextureDeferredSrb()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
     QVERIFY(!inputImage.isNull());
@@ -3718,9 +3841,6 @@ void tst_QRhi::renderToTextureDeferredUpdateSamplerInSrb()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
@@ -3862,9 +3982,6 @@ void tst_QRhi::renderToTextureMultipleUniformBuffersAndDynamicOffset()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QImage inputImage;
     inputImage.load(QLatin1String(":/data/qt256.png"));
@@ -4028,9 +4145,6 @@ void tst_QRhi::renderToTextureSrbReuse()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     // Draw a textured quad with opacity 0.5. The difference to the simple tests
     // of the same kind is that there are two (configuration-wise identical)
@@ -4206,9 +4320,6 @@ void tst_QRhi::renderToTextureIndexedDraw()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     const QSize outputSize(1920, 1080);
     QScopedPointer<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, outputSize, 1,
                                                         QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
@@ -4328,9 +4439,6 @@ void tst_QRhi::renderToTextureArrayMultiView()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     if (!rhi->isFeatureSupported(QRhi::MultiView))
         QSKIP("Multiview not supported, skipping testing on this backend");
@@ -4517,9 +4625,6 @@ void tst_QRhi::renderToTextureScissorChange()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
 #ifdef TST_GL
     if (impl == QRhi::OpenGLES2) {
         rhi->makeThreadLocalNativeContextCurrent();
@@ -4674,9 +4779,6 @@ void tst_QRhi::renderToWindowSimple()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     QScopedPointer<QWindow> window(new QWindow);
     setWindowType(window.data(), impl);
 
@@ -4827,9 +4929,6 @@ void tst_QRhi::renderToTextureSameSrbDifferentShaders()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     const QSize outputSize(1920, 1080);
     QScopedPointer<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, outputSize, 1,
@@ -5129,9 +5228,6 @@ void tst_QRhi::resourceUpdateBatchBufferTextureWithSwapchainFrames()
     QScopedPointer<QRhi> rhi(QRhi::create(impl, initParams, QRhi::Flags(), nullptr));
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing buffer resource updates");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi.get()))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     QScopedPointer<QWindow> window(new QWindow);
     setWindowType(window.data(), impl);
@@ -5570,8 +5666,6 @@ void tst_QRhi::indexedIndirectMultiDrawBaseline()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing indexedIndirectMultiDrawBaseline");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
         QSKIP("Indirect draw not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::BaseVertex))
@@ -5713,8 +5807,6 @@ void tst_QRhi::indexedIndirectMultiDrawCustomStride()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing indexedIndirectMultiDrawCustomStride");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
         QSKIP("Indirect draw not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::BaseVertex))
@@ -5860,8 +5952,6 @@ void tst_QRhi::indexedIndirectMultiDrawFromCompute()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing indexedIndirectMultiDrawFromCompute");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::Compute))
         QSKIP("Compute not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
@@ -6026,8 +6116,6 @@ void tst_QRhi::indexedIndirectMultiDrawHighDrawCount()
         QSKIP("QRhi could not be created, skipping testing "
               "indexedIndirectMultiDrawHighDrawCount");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
         QSKIP("Indirect draw not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::BaseVertex))
@@ -6216,8 +6304,6 @@ void tst_QRhi::indexedIndirectMultiDrawHighDrawCountViewport()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing "
               "indexedIndirectMultiDrawHighDrawCountViewport");
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
         QSKIP("Indirect draw not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::BaseVertex))
@@ -6370,8 +6456,6 @@ void tst_QRhi::indexedIndirectMultiDrawHighDrawCountMultisample()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing "
               "indexedIndirectMultiDrawHighDrawCountMultisample");
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
         QSKIP("Indirect draw not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::BaseVertex))
@@ -6526,8 +6610,6 @@ void tst_QRhi::indexedIndirectMultiDrawHighDrawCountMultisampleDepthResolve()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing "
               "indexedIndirectMultiDrawHighDrawCountMultisampleDepthResolve");
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
     if (!rhi->isFeatureSupported(QRhi::DrawIndirect))
         QSKIP("Indirect draw not supported on this backend");
     if (!rhi->isFeatureSupported(QRhi::BaseVertex))
@@ -7829,7 +7911,7 @@ void tst_QRhi::threeDimTexture()
 
     // SwiftShader reports 3D textures as supported but samples them incorrectly,
     // on Vulkan as well as on OpenGLES.
-    if (isAndroidSwiftShader(rhi))
+    if (impl == QRhi::OpenGLES2 && isAndroidSwiftShader(rhi))
         QSKIP("SwiftShader does not implement 3D textures correctly (QTBUG-132934)");
 
     const int WIDTH = 512;
@@ -8002,9 +8084,6 @@ void tst_QRhi::oneDimTexture()
     QRhi *rhi = sharedRhi(impl, initParams);
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing 1D textures");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     if (!rhi->isFeatureSupported(QRhi::OneDimensionalTextures))
         QSKIP("Skipping testing 1D textures because they are reported as unsupported");
@@ -8646,9 +8725,6 @@ void tst_QRhi::renderToFloatTexture()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     if (impl == QRhi::OpenGLES2 && isAndroidSwiftShader(rhi))
         QSKIP("SwiftShader does not support this OpenGLES feature (QTBUG-132934)");
 
@@ -8741,9 +8817,6 @@ void tst_QRhi::renderToRgb10Texture()
     QRhi *rhi = sharedRhi(impl, initParams);
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing rendering");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     if (impl == QRhi::OpenGLES2 && isAndroidSwiftShader(rhi))
         QSKIP("SwiftShader does not support this OpenGLES feature (QTBUG-132934)");
@@ -9342,9 +9415,6 @@ void tst_QRhi::storageBuffer()
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing");
 
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
-
     if (!rhi->isFeatureSupported(QRhi::Feature::Compute))
         QSKIP("Compute is not supported with this graphics API, skipping test");
 
@@ -9472,9 +9542,6 @@ void tst_QRhi::storageBuffer()
     QRhi *rhi = sharedRhi(impl, initParams);
     if (!rhi)
         QSKIP("QRhi could not be created, skipping testing");
-
-    if (impl == QRhi::Vulkan && isAndroidSwiftShader(rhi))
-        QSKIP("SwiftShader renders and reads back unreliably (QTBUG-146930)");
 
     if (!rhi->isFeatureSupported(QRhi::Feature::Compute))
         QSKIP("Compute is not supported with this graphics API, skipping test");

@@ -157,14 +157,14 @@ static inline QByteArray makePattern(const QByteArray &value)
     const char *e = p + value.size();
     for ( ; p < e; ++p) {
         if (*p == '\\' && ++p < e) {
-            if (*p == 'x') { // hex (\\xff)
-                char c = 0;
+            if (*p == 'x') { // hex (\\xff), up to 2 digits; a literal 'x' if none
+                char c = 'x';
                 for (int i = 0; i < 2 && p + 1 < e; ++i) {
+                    const int h = fromHex(p[1]);
+                    if (h == -1)
+                        break;
                     ++p;
-                    if (const int h = fromHex(*p); h != -1)
-                        c = (c << 4) + h;
-                    else
-                        continue;
+                    c = i == 0 ? char(h) : char((c << 4) + h);
                 }
                 *data++ = c;
             } else if (isOctalDigit(*p)) { // oct (\\7, or \\77, or \\377)
@@ -322,7 +322,7 @@ QByteArray QMimeMagicRule::mask() const
     return result;
 }
 
-bool QMimeMagicRule::matches(const QByteArray &data) const
+bool QMimeMagicRule::matches(const QByteArray &data, int depth) const
 {
     const bool ok = m_matchFunction && (this->*m_matchFunction)(data);
     if (!ok)
@@ -332,11 +332,16 @@ bool QMimeMagicRule::matches(const QByteArray &data) const
     if (m_subMatches.isEmpty())
         return true;
 
+    // Rules can be nested arbitrarily deeply in the XML files, so refuse to
+    // recurse any further and treat the rule as not matching.
+    if (depth <= 0)
+        return false;
+
     //qDebug() << "Checking" << m_subMatches.count() << "sub-rules";
     // Check that one of the submatches matches too
-    for ( QList<QMimeMagicRule>::const_iterator it = m_subMatches.begin(), end = m_subMatches.end() ;
-          it != end ; ++it ) {
-        if ((*it).matches(data)) {
+    for (QList<QMimeMagicRule>::const_iterator it = m_subMatches.begin(), end = m_subMatches.end();
+         it != end ; ++it) {
+        if ((*it).matches(data, depth - 1)) {
             // One of the hierarchies matched -> mimetype recognized.
             return true;
         }

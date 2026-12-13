@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
 #include <QtCore/private/qnapi_p.h>
-#include <qohosjsenv_p.h>
 #include <QtCore/qobject.h>
 #include <QtCore/qscopeguard.h>
 #include <QtGui/private/qguiapplication_p.h>
@@ -11,12 +10,11 @@
 #include <info/application_target_sdk_version.h>
 #include <memory>
 #include <qohosapppermissions_p.h>
-#include <qohosenums.h>
 #include <qohosplatformclipboard.h>
 #include <qohosplatformintegration.h>
 #include <qohosplatformservices.h>
 #include <qohosplatformwindow.h>
-#include <qohosplugincore.h>
+#include <qohosqpaenums.h>
 #include <qohosqpafunctions_p.h>
 #include <qohosutils.h>
 #include <qohoswindowproperty.h>

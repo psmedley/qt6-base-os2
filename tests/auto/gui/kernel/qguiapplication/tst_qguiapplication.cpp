@@ -109,6 +109,11 @@ void tst_QGuiApplication::displayName()
     QGuiApplication app(argc, argv);
     QSignalSpy spy(&app, &QGuiApplication::applicationDisplayNameChanged);
 
+    const auto reset = qScopeGuard([&] {
+        QGuiApplication::setApplicationName(QString());
+        QGuiApplication::setApplicationDisplayName(QString());
+    });
+
     QCOMPARE(::qAppName(), QString::fromLatin1("tst_qguiapplication"));
     QCOMPARE(QGuiApplication::applicationName(), QString::fromLatin1("tst_qguiapplication"));
     QCOMPARE(QGuiApplication::applicationDisplayName(), QString::fromLatin1("tst_qguiapplication"));
@@ -926,6 +931,9 @@ void tst_QGuiApplication::quitOnLastWindowClosedMulti()
 {
     int argc = 0;
     QGuiApplication app(argc, nullptr);
+
+    SKIP_IF_TWO_TOP_LEVEL_WINDOWS_UNSUPPORTED();
+
     const QRect screenGeometry = QGuiApplication::primaryScreen()->availableVirtualGeometry();
 
     QSignalSpy spyAboutToQuit(&app, &QCoreApplication::aboutToQuit);
@@ -1411,6 +1419,8 @@ void tst_QGuiApplication::topLevelAt()
 
     if (QGuiApplication::platformName().startsWith(QLatin1String("wayland"), Qt::CaseInsensitive))
         QSKIP("QGuiApplication::topLevelAt() is not Wayland compliant, see also QTBUG-121015");
+
+    SKIP_IF_TWO_TOP_LEVEL_WINDOWS_UNSUPPORTED();
 
     QWindow bottom;
     bottom.setObjectName("Bottom");

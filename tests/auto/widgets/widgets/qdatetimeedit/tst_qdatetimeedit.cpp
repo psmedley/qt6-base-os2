@@ -62,9 +62,10 @@ class EditorDateEdit : public QDateTimeEdit
 {
     Q_OBJECT
 public:
-    EditorDateEdit(QWidget *parent = nullptr) : QDateTimeEdit(parent) {}
-    QLineEdit *lineEdit() { return QDateTimeEdit::lineEdit(); }
-    friend class tst_QDateTimeEdit;
+    using QDateTimeEdit::QDateTimeEdit;
+    using QDateTimeEdit::lineEdit;
+    using QDateTimeEdit::initStyleOption;
+    using QDateTimeEdit::focusNextPrevChild;
 };
 
 class PressAndHoldStyle : public QProxyStyle
@@ -282,7 +283,6 @@ private slots:
 
 private:
     EditorDateEdit* testWidget;
-    QWidget *testFocusWidget;
 };
 
 typedef QList<QDate> DateList;
@@ -294,19 +294,14 @@ static QLatin1String modifierToName(Qt::KeyboardModifier modifier)
     switch (modifier) {
     case Qt::NoModifier:
         return QLatin1String("No");
-        break;
     case Qt::ControlModifier:
         return QLatin1String("Ctrl");
-        break;
     case Qt::ShiftModifier:
         return QLatin1String("Shift");
-        break;
     case Qt::AltModifier:
         return QLatin1String("Alt");
-        break;
     case Qt::MetaModifier:
         return QLatin1String("Meta");
-        break;
     default:
         qFatal("Unexpected keyboard modifier");
         return QLatin1String();
@@ -409,15 +404,10 @@ void tst_QDateTimeEdit::initTestCase()
                  qPrintable(QLocale::languageToString(system.language())),
                  qPrintable(QLocale::territoryToString(system.territory())));
     testWidget = new EditorDateEdit;
-    testFocusWidget = new QWidget(nullptr);
-    testFocusWidget->resize(200, 100);
-    testFocusWidget->show();
 }
 
 void tst_QDateTimeEdit::cleanupTestCase()
 {
-    delete testFocusWidget;
-    testFocusWidget = 0;
     delete testWidget;
     testWidget = 0;
 }
@@ -431,7 +421,7 @@ void tst_QDateTimeEdit::init()
     testWidget->setDisplayFormat("dd/MM/yyyy"); // Nice default to have
     testWidget->setDateTime(QDateTime(QDate(2000, 1, 1), QTime(0, 0)));
     testWidget->show();
-    testFocusWidget->move(-1000, -1000);
+    QVERIFY(QTest::qWaitForWindowExposed(testWidget));
 }
 
 void tst_QDateTimeEdit::cleanup()
@@ -443,6 +433,7 @@ void tst_QDateTimeEdit::cleanup()
     testWidget->setWrapping(false);
     // Restore the default.
     testWidget->setCalendarPopup(false);
+    testWidget->hide();
 }
 
 void tst_QDateTimeEdit::constructor_qwidget()
@@ -2374,7 +2365,7 @@ void tst_QDateTimeEdit::mousePress()
 
     // Ask the SC_SpinBoxUp button location from style
     QStyleOptionSpinBox so;
-    so.rect = testWidget->rect();
+    testWidget->initStyleOption(&so);
     QRect rectUp = testWidget->style()->subControlRect(QStyle::CC_SpinBox, &so, QStyle::SC_SpinBoxUp, testWidget);
 
     // Send mouseClick to center of SC_SpinBoxUp
@@ -2965,12 +2956,14 @@ void tst_QDateTimeEdit::calendarPopup()
     {
         QDateEdit edit;
         QVERIFY(!edit.calendarWidget());
-        QCalendarWidget *cw = new QCalendarWidget;
-        edit.setCalendarWidget(cw);
+        std::unique_ptr<QCalendarWidget> cw = std::make_unique<QCalendarWidget>();
+        QTest::ignoreMessage(QtWarningMsg,
+                             "QDateTimeEdit::setCalendarWidget: calendarPopup is set to false");
+        edit.setCalendarWidget(cw.get());
         QVERIFY(!edit.calendarWidget());
         edit.setCalendarPopup(true);
-        edit.setCalendarWidget(cw);
-        QCOMPARE(edit.calendarWidget(), cw);
+        edit.setCalendarWidget(cw.get());
+        QCOMPARE(edit.calendarWidget(), cw.get());
         edit.setDateRange(QDate(1980, 1, 5), QDate(1980, 2, 11));
         QCOMPARE(cw->minimumDate(), edit.minimumDate());
         QCOMPARE(cw->maximumDate(), edit.maximumDate());
@@ -2980,50 +2973,42 @@ void tst_QDateTimeEdit::calendarPopup()
         QCOMPARE(edit.date(), cw->selectedDate());
     }
 
-    testWidget->setDisplayFormat("dd/MM/yyyy");
-    testWidget->setDateTime(QDateTime(QDate(2000, 1, 1), QTime(0, 0)));
-    testWidget->show();
-    testWidget->setCalendarPopup(true);
-    QCOMPARE(testWidget->calendarPopup(), true);
-    QStyle *style = testWidget->style();
-    QStyleOptionComboBox opt;
-    opt.initFrom(testWidget);
-    opt.editable = true;
-    opt.subControls = QStyle::SC_ComboBoxArrow;
-    QRect rect = style->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxArrow, testWidget);
-    QTest::mouseClick(testWidget, Qt::LeftButton, {},
-                      QPoint(rect.left() + rect.width() / 2, rect.top() + rect.height() / 2));
-    QWidget *wid = testWidget->findChild<QWidget *>("qt_datetimedit_calendar");
-    QVERIFY(wid != 0);
-    testWidget->hide();
+    {
+        QTimeEdit timeEdit;
+        timeEdit.setCalendarPopup(true);
+        timeEdit.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&timeEdit));
+        QStyleOptionComboBox opt;
+        opt.initFrom(&timeEdit);
+        opt.subControls = QStyle::SC_ComboBoxArrow;
+        const auto rect = timeEdit.style()->subControlRect(QStyle::CC_ComboBox, &opt,
+                                                           QStyle::SC_ComboBoxArrow, &timeEdit);
+        QTest::mouseClick(&timeEdit, Qt::LeftButton, { },
+                          QPoint(rect.left() + rect.width() / 2, rect.top() + rect.height() / 2));
+        QWidget *wid2 = timeEdit.findChild<QWidget *>("qt_datetimedit_calendar");
+        QVERIFY(!wid2);
+    }
+    for (bool bReadOnly : { false, true }) {
+        QDateEdit dateEdit;
+        dateEdit.setCalendarPopup(true);
+        dateEdit.setReadOnly(bReadOnly);
+        dateEdit.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dateEdit));
 
-    QTimeEdit timeEdit;
-    timeEdit.setCalendarPopup(true);
-    timeEdit.show();
-
-    opt.initFrom(&timeEdit);
-    opt.subControls = QStyle::SC_ComboBoxArrow;
-    rect = style->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxArrow, &timeEdit);
-    QTest::mouseClick(&timeEdit, Qt::LeftButton, {},
-                      QPoint(rect.left() + rect.width() / 2, rect.top() + rect.height() / 2));
-    QWidget *wid2 = timeEdit.findChild<QWidget *>("qt_datetimedit_calendar");
-    QVERIFY(!wid2);
-    timeEdit.hide();
-
-
-    QDateEdit dateEdit;
-    dateEdit.setCalendarPopup(true);
-    dateEdit.setReadOnly(true);
-    dateEdit.show();
-
-    opt.initFrom(&dateEdit);
-    opt.subControls = QStyle::SC_ComboBoxArrow;
-    rect = style->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxArrow, &dateEdit);
-    QTest::mouseClick(&dateEdit, Qt::LeftButton, {},
-                      QPoint(rect.left() + rect.width() / 2, rect.top() + rect.height() / 2));
-    QWidget *wid3 = dateEdit.findChild<QWidget *>("qt_datetimedit_calendar");
-    QVERIFY(!wid3);
-    dateEdit.hide();
+        QStyleOptionComboBox opt;
+        opt.editable = !bReadOnly;
+        opt.initFrom(&dateEdit);
+        opt.subControls = QStyle::SC_ComboBoxArrow;
+        const auto rect = dateEdit.style()->subControlRect(QStyle::CC_ComboBox, &opt,
+                                                           QStyle::SC_ComboBoxArrow, &dateEdit);
+        QTest::mouseClick(&dateEdit, Qt::LeftButton, { }, rect.center());
+        QWidget *wid3 = dateEdit.findChild<QWidget *>("qt_datetimedit_calendar");
+        if (bReadOnly)
+            QVERIFY(wid3 == nullptr);
+        else
+            QVERIFY(wid3 != nullptr);
+        const QDateTime dt = dateEdit.dateTime();
+    }
 }
 
 class RestoreLayoutDirectioner

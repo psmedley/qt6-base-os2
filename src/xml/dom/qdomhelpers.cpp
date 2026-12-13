@@ -13,23 +13,9 @@
 #include "qxmlstream.h"
 #include "private/qxmlstream_p.h"
 
-#include <memory>
-#include <stack>
-
 QT_BEGIN_NAMESPACE
 
 using namespace Qt::StringLiterals;
-
-template <typename T, typename...Args>
-static QExplicitlySharedDataPointer<T> qdom_make_esdp(Args&&...args)
-{
-    QExplicitlySharedDataPointer<T> dp{
-        new T(std::forward<Args>(args)...),
-        QAdoptSharedDataTag{}
-    };
-    Q_ASSERT(dp->ref.loadRelaxed() == 1);
-    return dp;
-}
 
 /**************************************************************
  *
@@ -141,13 +127,6 @@ bool QDomBuilder::characters(const QString &characters, bool cdata)
     QExplicitlySharedDataPointer<QDomNodePrivate> n;
     if (cdata) {
         n.reset(doc->createCDATASection(characters));
-    } else if (!entityName.isEmpty()) {
-        auto e = qdom_make_esdp<QDomEntityPrivate>(
-                    doc, nullptr, entityName, QString(), QString(), QString());
-        e->value = characters;
-        doc->doctype()->appendChild(e.get());
-        e.reset(); // reaps unless appendChild() adopted
-        n.reset(doc->createEntityReference(entityName));
     } else {
         n.reset(doc->createTextNode(characters));
     }
@@ -186,18 +165,6 @@ void QDomBuilder::fatalError(const QString &message)
     parseResult.errorMessage = message;
     parseResult.errorLine = reader->lineNumber();
     parseResult.errorColumn = reader->columnNumber();
-}
-
-bool QDomBuilder::startEntity(const QString &name)
-{
-    entityName = name;
-    return true;
-}
-
-bool QDomBuilder::endEntity()
-{
-    entityName.clear();
-    return true;
 }
 
 bool QDomBuilder::comment(const QString &characters)
@@ -259,8 +226,6 @@ bool QDomParser::parseProlog()
 {
     Q_ASSERT(reader);
 
-    bool foundDtd = false;
-
     while (!reader->atEnd()) {
         reader->readNext();
 
@@ -296,11 +261,10 @@ bool QDomParser::parseProlog()
             }
             break;
         case QXmlStreamReader::DTD:
-            if (foundDtd) {
+            if constexpr (false) {
+                // ### kept for the translated string
                 domBuilder.fatalError(QDomParser::tr("Multiple DTD sections are not allowed"));
-                return false;
             }
-            foundDtd = true;
 
             if (!domBuilder.startDTD(reader->dtdName().toString(),
                                      reader->dtdPublicId().toString(),
@@ -341,11 +305,9 @@ bool QDomParser::parseBody()
 {
     Q_ASSERT(reader);
 
-    std::stack<QString> tagStack;
     while (!reader->atEnd() && !reader->hasError()) {
         switch (reader->tokenType()) {
         case QXmlStreamReader::StartElement:
-            tagStack.push(reader->qualifiedName().toString());
             if (!domBuilder.startElement(reader->namespaceUri().toString(),
                                          reader->qualifiedName().toString(),
                                          reader->attributes())) {
@@ -355,12 +317,12 @@ bool QDomParser::parseBody()
             }
             break;
         case QXmlStreamReader::EndElement:
-            if (tagStack.empty() || reader->qualifiedName() != tagStack.top()) {
+            if constexpr (false) {
+                // ### kept for the translated string
                 domBuilder.fatalError(
                         QDomParser::tr("Unexpected end element '%1'").arg(reader->name()));
-                return false;
             }
-            tagStack.pop();
+
             if (!domBuilder.endElement()) {
                 domBuilder.fatalError(
                         QDomParser::tr("Error occurred while processing an end element"));
@@ -414,9 +376,9 @@ bool QDomParser::parseBody()
         return false;
     }
 
-    if (!tagStack.empty()) {
+    if constexpr (false) {
+        // ### kept for the translated string
         domBuilder.fatalError(QDomParser::tr("Tag mismatch"));
-        return false;
     }
 
     return true;

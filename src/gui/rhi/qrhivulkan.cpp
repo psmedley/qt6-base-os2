@@ -371,6 +371,33 @@ QT_BEGIN_NAMESPACE
     for details.
  */
 
+#ifdef VK_VERSION_1_1
+// Cannot rely on VK_ENABLE_BETA_EXTENSIONS. Declare what we need ourselves.
+// The layout is fixed by the extension specification.
+struct QVkPhysicalDevicePortabilitySubsetFeatures
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 constantAlphaColorBlendFactors;
+    VkBool32 events;
+    VkBool32 imageViewFormatReinterpretation;
+    VkBool32 imageViewFormatSwizzle;
+    VkBool32 imageView2DOn3DImage;
+    VkBool32 multisampleArrayImage;
+    VkBool32 mutableComparisonSamplers;
+    VkBool32 pointPolygons;
+    VkBool32 samplerMipLodBias;
+    VkBool32 separateStencilMaskRef;
+    VkBool32 shaderSampleRateInterpolationFunctions;
+    VkBool32 tessellationIsolines;
+    VkBool32 tessellationPointMode;
+    VkBool32 triangleFans;
+    VkBool32 vertexAttributeAccessBeyondStride;
+};
+
+static const VkStructureType QVK_STRUCTURE_TYPE_PDPSF = VkStructureType(1000163000);
+#endif
+
 template <class Int>
 inline Int aligned(Int v, Int byteAlign)
 {
@@ -536,8 +563,7 @@ static inline void addToChain(T *head, void *entry)
 
 bool QRhiVulkan::create(QRhi::Flags flags)
 {
-    Q_ASSERT(inst);
-    if (!inst->isValid()) {
+    if (!inst || !inst->isValid()) {
         qWarning("Vulkan instance is not valid");
         return false;
     }
@@ -674,6 +700,8 @@ bool QRhiVulkan::create(QRhi::Flags flags)
     }
     qCDebug(QRHI_LOG_INFO, "%d device extensions available", int(devExts.size()));
 
+    const bool hasPhysDevProp2 = inst->extensions().contains(QByteArrayLiteral("VK_KHR_get_physical_device_properties2"));
+
     bool featuresQueried = false;
 #ifdef VK_VERSION_1_1
     VkPhysicalDeviceFeatures2 physDevFeaturesChainable = {};
@@ -692,7 +720,12 @@ bool QRhiVulkan::create(QRhi::Flags flags)
     if (devExts.contains(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
         addToChain(&physDevFeaturesChainable, &deviceFaultFeatures);
 #endif
-#endif
+
+    QVkPhysicalDevicePortabilitySubsetFeatures portabilitySubsetFeatures = {};
+    portabilitySubsetFeatures.sType = QVK_STRUCTURE_TYPE_PDPSF;
+    if (hasPhysDevProp2 && devExts.contains(QByteArrayLiteral("VK_KHR_portability_subset")))
+        addToChain(&physDevFeaturesChainable, &portabilitySubsetFeatures);
+#endif // VK_VERSION_1_1
 
     // Vulkan >=1.2 headers at build time, >=1.2 implementation at run time
 #ifdef VK_VERSION_1_2
@@ -806,8 +839,6 @@ bool QRhiVulkan::create(QRhi::Flags flags)
         QList<const char *> requestedDevExts;
         requestedDevExts.append("VK_KHR_swapchain");
 
-        const bool hasPhysDevProp2 = inst->extensions().contains(QByteArrayLiteral("VK_KHR_get_physical_device_properties2"));
-
         if (devExts.contains(QByteArrayLiteral("VK_KHR_portability_subset"))) {
             if (hasPhysDevProp2) {
                 requestedDevExts.append("VK_KHR_portability_subset");
@@ -829,21 +860,42 @@ bool QRhiVulkan::create(QRhi::Flags flags)
 
 #ifdef VK_KHR_create_renderpass2
         if (devExts.contains(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
-            requestedDevExts.append(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
-            caps.renderPass2KHR = true;
+            // VK_KHR_create_renderpass2 depends on multiview and maintenance2. Both are
+            // core in Vulkan 1.1, but with a 1.0 instance they have to be requested
+            // explicitly, otherwise enabling create_renderpass2 is invalid.
+            bool canEnable = true;
+            if (caps.apiVersion < QVersionNumber(1, 1)) {
+                canEnable = hasPhysDevProp2
+                            && devExts.contains(QByteArrayLiteral("VK_KHR_multiview"))
+                            && devExts.contains(QByteArrayLiteral("VK_KHR_maintenance2"));
+                if (canEnable) {
+                    requestedDevExts.append("VK_KHR_multiview");
+                    requestedDevExts.append("VK_KHR_maintenance2");
+                }
+            }
+            if (canEnable) {
+                requestedDevExts.append(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+                caps.renderPass2KHR = true;
+            }
         }
 #endif
 
 #ifdef VK_KHR_depth_stencil_resolve
-        if (devExts.contains(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
-            requestedDevExts.append(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
-            caps.depthStencilResolveKHR = true;
+        {
+            const bool hasRenderPass2Dep = caps.renderPass2KHR || caps.apiVersion >= QVersionNumber(1, 2);
+            if (hasRenderPass2Dep && devExts.contains(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
+                requestedDevExts.append(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+                caps.depthStencilResolveKHR = true;
+            }
         }
 #endif
 
 #ifdef VK_KHR_fragment_shading_rate
-        if (devExts.contains(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME))
-            requestedDevExts.append(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        {
+            const bool hasRenderPass2Dep = caps.renderPass2KHR || caps.apiVersion >= QVersionNumber(1, 2);
+            if (hasRenderPass2Dep && devExts.contains(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME))
+                requestedDevExts.append(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        }
 #endif
 
 #ifdef VK_EXT_device_fault
@@ -2699,6 +2751,9 @@ QRhi::FrameOpResult QRhiVulkan::beginFrame(QRhiSwapChain *swapChain, QRhi::Begin
     QVkSwapChain::FrameResources &frame(swapChainD->frameRes[frameResIndex]);
 
     inst->handle()->beginFrame(swapChainD->window);
+    auto instEndFrameOnErrorGuard = qScopeGuard([this, swapChainD] {
+        inst->handle()->endFrame(swapChainD->window);
+    });
 
     // Make sure the previous commands for the same frame slot have finished.
     //
@@ -2798,6 +2853,7 @@ QRhi::FrameOpResult QRhiVulkan::beginFrame(QRhiSwapChain *swapChain, QRhi::Begin
         }
     }
 
+    instEndFrameOnErrorGuard.dismiss();
     return QRhi::FrameOpSuccess;
 }
 
@@ -3176,6 +3232,7 @@ QRhi::FrameOpResult QRhiVulkan::endOffscreenFrame(QRhi::EndFrameFlags flags)
 QRhi::FrameOpResult QRhiVulkan::finish()
 {
     QVkSwapChain *swapChainD = nullptr;
+    QVkSwapChain::FrameResources *swapChainFrameRes = nullptr;
     if (inFrame) {
         // There is either a swapchain or an offscreen frame on-going.
         // End command recording and submit what we have.
@@ -3191,13 +3248,19 @@ QRhi::FrameOpResult QRhiVulkan::finish()
             Q_ASSERT(currentSwapChain);
             Q_ASSERT(currentSwapChain->cbWrapper.recordingPass == QVkCommandBuffer::NoPass);
             swapChainD = currentSwapChain;
+            swapChainFrameRes = &swapChainD->frameRes[swapChainD->bufferCount > 1 ? currentFrameSlot : 0];
             recordPrimaryCommandBuffer(&swapChainD->cbWrapper);
             swapChainD->cbWrapper.resetCommands();
             cb = swapChainD->cbWrapper.cb;
         }
-        QRhi::FrameOpResult submitres = endAndSubmitPrimaryCommandBuffer(cb, VK_NULL_HANDLE, nullptr, nullptr);
+        VkSemaphore *waitSem = swapChainFrameRes && swapChainFrameRes->imageSemWaitable
+                               ? &swapChainFrameRes->imageSem
+                               : nullptr;
+        QRhi::FrameOpResult submitres = endAndSubmitPrimaryCommandBuffer(cb, VK_NULL_HANDLE, waitSem, nullptr);
         if (submitres != QRhi::FrameOpSuccess)
             return submitres;
+        if (waitSem)
+            swapChainFrameRes->imageSemWaitable = false;
     }
 
     df->vkQueueWaitIdle(gfxQueue);
@@ -3209,9 +3272,8 @@ QRhi::FrameOpResult QRhiVulkan::finish()
         if (ofr.active) {
             startPrimaryCommandBuffer(&ofr.cbWrapper[currentFrameSlot]->cb);
         } else {
-            QVkSwapChain::FrameResources &frame(swapChainD->frameRes[currentFrameSlot]);
-            startPrimaryCommandBuffer(&frame.cmdBuf);
-            swapChainD->cbWrapper.cb = frame.cmdBuf;
+            startPrimaryCommandBuffer(&swapChainFrameRes->cmdBuf);
+            swapChainD->cbWrapper.cb = swapChainFrameRes->cmdBuf;
         }
     }
 
@@ -3971,7 +4033,7 @@ void QRhiVulkan::trackedImageBarrier(QVkCommandBuffer *cbD, QVkTexture *texD,
     barrier.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
     barrier.subresourceRange.baseArrayLayer = 0;
     barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
-    barrier.oldLayout = s.layout; // new textures have this set to PREINITIALIZED
+    barrier.oldLayout = s.layout; // new textures have this set to UNDEFINED
     barrier.newLayout = layout;
     barrier.srcAccessMask = s.access; // may be 0 but that's fine
     barrier.dstAccessMask = access;
@@ -4420,12 +4482,8 @@ void QRhiVulkan::enqueueResourceUpdates(QVkCommandBuffer *cbD, QRhiResourceUpdat
             QVkTexture *utexD = QRHI_RES(QVkTexture, u.dst);
             // batch into a single staging buffer and a single CopyBufferToImage with multiple copyInfos
             VkDeviceSize stagingSize = 0;
-            for (int layer = 0, maxLayer = u.subresDesc.size(); layer < maxLayer; ++layer) {
-                for (int level = 0; level < QRhi::MAX_MIP_LEVELS; ++level) {
-                    for (const QRhiTextureSubresourceUploadDescription &subresDesc : std::as_const(u.subresDesc[layer][level]))
-                        stagingSize += subresUploadByteSize(subresDesc);
-                }
-            }
+            for (const auto &subres : u.subresDesc)
+                stagingSize += subresUploadByteSize(subres.desc);
 
             Q_ASSERT(!utexD->stagingBuffers[currentFrameSlot]);
             VkBufferCreateInfo bufferInfo = {};
@@ -4460,17 +4518,8 @@ void QRhiVulkan::enqueueResourceUpdates(QVkCommandBuffer *cbD, QRhiResourceUpdat
                 continue;
             }
 
-            for (int layer = 0, maxLayer = u.subresDesc.size(); layer < maxLayer; ++layer) {
-                for (int level = 0; level < QRhi::MAX_MIP_LEVELS; ++level) {
-                    const QList<QRhiTextureSubresourceUploadDescription> &srd(u.subresDesc[layer][level]);
-                    if (srd.isEmpty())
-                        continue;
-                    for (const QRhiTextureSubresourceUploadDescription &subresDesc : std::as_const(srd)) {
-                        prepareUploadSubres(utexD, layer, level,
-                                            subresDesc, &curOfs, mp, &copyInfos);
-                    }
-                }
-            }
+            for (const auto &subres : u.subresDesc)
+                prepareUploadSubres(utexD, subres.layer, subres.level, subres.desc, &curOfs, mp, &copyInfos);
             vmaFlushAllocation(toVmaAllocator(allocator), a, 0, stagingSize);
             vmaUnmapMemory(toVmaAllocator(allocator), a);
 
@@ -5425,7 +5474,7 @@ void QRhiVulkan::recordTransitionPassResources(QVkCommandBuffer *cbD, const QRhi
         barrier.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
         barrier.subresourceRange.baseArrayLayer = 0;
         barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
-        barrier.oldLayout = s.layout; // new textures have this set to PREINITIALIZED
+        barrier.oldLayout = s.layout; // new textures have this set to UNDEFINED
         barrier.newLayout = layout;
         barrier.srcAccessMask = s.access; // may be 0 but that's fine
         barrier.dstAccessMask = access;
@@ -6123,20 +6172,26 @@ void QRhiVulkan::setShaderResources(QRhiCommandBuffer *cb, QRhiShaderResourceBin
     }
 
     if (addWriteBarrier) {
+        VkDependencyFlags dependencyFlags = cbD->recordingPass == QVkCommandBuffer::RenderPass ? VK_DEPENDENCY_BY_REGION_BIT : 0;
+#ifdef VK_VERSION_1_1
+        auto *rpd = cbD->currentTarget ? static_cast<QVkRenderPassDescriptor*>(cbD->currentTarget->renderPassDescriptor()) : nullptr;
+        if (rpd && rpd->multiViewCount >= 2)
+            dependencyFlags |= VK_DEPENDENCY_VIEW_LOCAL_BIT;
+#endif
         if (cbD->passUsesSecondaryCb) {
             VkMemoryBarrier barrier = {};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             barrier.pNext = nullptr;
             barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             barrier.srcAccessMask = barrier.dstAccessMask;
-            df->vkCmdPipelineBarrier(cbD->activeSecondaryCbStack.last(), writeBarrierSrcStageMask, writeBarrierDstStageMask, 0,
+            df->vkCmdPipelineBarrier(cbD->activeSecondaryCbStack.last(), writeBarrierSrcStageMask, writeBarrierDstStageMask, dependencyFlags,
                                  1, &barrier,
                                  0, VK_NULL_HANDLE,
                                  0, VK_NULL_HANDLE);
         } else {
             QVkCommandBuffer::Command &cmd(cbD->commands.get());
             cmd.cmd = QVkCommandBuffer::Command::MemoryBarrier;
-            cmd.args.memoryBarrier.dependencyFlags = 0;
+            cmd.args.memoryBarrier.dependencyFlags = dependencyFlags;
             cmd.args.memoryBarrier.dstStageMask = writeBarrierDstStageMask;
             cmd.args.memoryBarrier.srcStageMask = writeBarrierSrcStageMask;
             cmd.args.memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -7604,7 +7659,7 @@ bool QVkTexture::prepareCreate(QSize *adjustedSize)
         return false;
     }
 
-    usageState.layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    usageState.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     usageState.access = 0;
     usageState.stage = 0;
 
@@ -7708,7 +7763,9 @@ bool QVkTexture::create()
     imageInfo.arrayLayers = isCube ? 6 : (isArray ? qMax(0, m_arraySize) : 1);
     imageInfo.samples = samples;
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imageInfo.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    // Must be UNDEFINED (and not PREINITIALIZED) with optimal tiling. The
+    // image is device local and is never written by the host anyway.
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (isRenderTarget) {

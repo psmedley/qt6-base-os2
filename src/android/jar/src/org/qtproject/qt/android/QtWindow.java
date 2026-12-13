@@ -23,10 +23,16 @@ import android.view.WindowInsetsController;
 import android.os.Build;
 
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 @SuppressLint("ViewConstructor")
-class QtWindow extends QtLayout implements QtSurfaceInterface {
+class QtWindow extends QtLayout implements QtSurfaceInterface
+{
     private View m_surfaceContainer;
+    // Read from native code on the Qt GUI thread, written on the UI thread.
+    private volatile Surface m_surface;
+    private boolean m_nativeSurfaceRetired = false;
+    private final ConcurrentLinkedQueue<Runnable> m_pendingSurfaceReleases = new ConcurrentLinkedQueue<>();
     private View m_nativeView;
     private final HashMap<Integer, QtWindow> m_childWindows = new HashMap<>();
     private QtWindow m_parentWindow;
@@ -35,9 +41,12 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
     private boolean m_editTextFocusInitialized = false;
     private final QtInputConnection.QtInputConnectionListener m_inputConnectionListener;
     private boolean m_firstSafeMarginsDelivered = false;
+    private WindowInsets m_pendingSafeAreaInsets;
     private int m_actionBarHeight = -1;
 
-    private static native void setSurface(int windowId, Surface surface);
+    private static native void surfaceCreated(int windowId, Surface surface);
+    private static native void surfaceRedrawNeeded(int windowId, Runnable drawingFinished);
+    private static native void surfaceDestroyed(int windowId, Runnable surfaceReleased);
     private static native void safeAreaMarginsChanged(Insets insets, int id);
     static native void windowFocusChanged(boolean hasFocus, int id);
     static native void updateWindows();
@@ -46,19 +55,15 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
                     QtInputConnection.QtInputConnectionListener listener)
     {
         super(context);
-        setId(View.generateViewId());
         m_inputConnectionListener = listener;
         setParent(parentWindow);
         setFocusableInTouchMode(true);
         setDefaultFocusHighlightEnabled(false);
         setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 
-        // Views are by default visible, but QWindows are not.
-        // We should ideally pick up the actual QWindow state here,
-        // but QWindowPrivate::setVisible() expects to control the
-        // order of events tightly, so we need to wait for a call
-        // to QAndroidPlatformWindow::setVisible().
-        setVisible(false);
+        // Views are by default visible, but QWindows are not. Set directly, the
+        // view isn't attached yet, so no queued action can undo a later commit.
+        setVisibility(View.INVISIBLE);
 
         if (!isForeignWindow && context instanceof Activity) {
             // TODO QTBUG-122552 - Service keyboard input not implemented
@@ -78,13 +83,31 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
                 new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
                     @Override
                     public void onLongPress(MotionEvent event) {
-                        QtInputDelegate.longPress(getId(), (int) event.getX(), (int) event.getY());
+                        QtInputDelegate.longPress(getId(), (int) event.getX(), (int) event.getY(),
+                                                  event.getMetaState());
                     }
                 });
             m_gestureDetector.setIsLongpressEnabled(true);
         });
 
         registerSafeAreaMarginsListener();
+    }
+
+    // Reports safe margins for this window and its children. Also called from
+    // the decor listener, since the insets dispatch can be consumed above us.
+    void reportSafeAreaMarginsFromRoot(WindowInsets freshInsets)
+    {
+        if (!isAttachedToWindow())
+            return;
+        // Post so the layout settles before measuring. Inside a dispatch the
+        // root insets are still the old ones, so use the dispatched insets.
+        getRootView().post(() -> {
+            WindowInsets insets = freshInsets != null ? freshInsets : getRootWindowInsets();
+            if (insets != null)
+                updateSafeAreaMargins(insets);
+        });
+        for (QtWindow child : m_childWindows.values())
+            child.reportSafeAreaMarginsFromRoot(freshInsets);
     }
 
     void registerSafeAreaMarginsListener()
@@ -94,7 +117,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
 
         setOnApplyWindowInsetsListener((view, insets) -> {
             WindowInsets windowInsets = view.onApplyWindowInsets(insets);
-            reportSafeAreaMargins(windowInsets, getId());
+            updateSafeAreaMargins(windowInsets);
 
             return windowInsets;
         });
@@ -103,7 +126,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
         if (isAttachedToWindow()) {
             WindowInsets insets = getRootWindowInsets();
             if (insets != null) {
-                getRootView().post(() -> reportSafeAreaMargins(insets, getId()));
+                getRootView().post(() -> updateSafeAreaMargins(insets));
                 m_firstSafeMarginsDelivered = true;
             }
         } else { // Otherwise request it upon attachement
@@ -128,7 +151,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
                         WindowInsets insets = getRootWindowInsets();
                         if (insets != null) {
                             getViewTreeObserver().removeOnPreDrawListener(this);
-                            getRootView().post(() -> reportSafeAreaMargins(insets, getId()));
+                            getRootView().post(() -> updateSafeAreaMargins(insets));
                             m_firstSafeMarginsDelivered = true;
                             return true;
                         }
@@ -141,12 +164,15 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
             };
             getViewTreeObserver().addOnPreDrawListener(listener);
         }
+    }
 
-        addOnLayoutChangeListener((view, l, t, r, b, oldl, oldt, oldr, oldb) -> {
-            WindowInsets insets = getRootWindowInsets();
-            if (insets != null)
-                getRootView().post(() -> reportSafeAreaMargins(insets, getId()));
-        });
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b)
+    {
+        // Report before the children are laid out, so Qt gets the safe area of
+        // this pass before a Surface the pass creates.
+        reportSafeAreaMargins();
+        super.onLayout(changed, l, t, r, b);
     }
 
     @SuppressWarnings("deprecation")
@@ -187,8 +213,26 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
         return Insets.of(left, top, right, bottom);
     }
 
-    private void reportSafeAreaMargins(WindowInsets insets, int id)
+    private void updateSafeAreaMargins(WindowInsets insets)
     {
+        if (getVisibility() != View.VISIBLE)
+            return;
+        // Retain fresh animation insets until the pending bounds are applied.
+        m_pendingSafeAreaInsets = insets;
+        if (!isLayoutRequested() || isInLayout())
+            reportSafeAreaMargins();
+    }
+
+    private void reportSafeAreaMargins()
+    {
+        WindowInsets insets = m_pendingSafeAreaInsets;
+        m_pendingSafeAreaInsets = null;
+        if (getVisibility() != View.VISIBLE || !(getContext() instanceof QtActivityBase))
+            return;
+        if (insets == null)
+            insets = getRootWindowInsets();
+        if (insets == null)
+            return;
         View rootView = getRootView();
 
         int[] rootLocation = new int[2];
@@ -214,7 +258,7 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
         int right = Math.max(0, Math.min(safeInsets.right, safeInsets.right - rightOffset));
         int bottom = Math.max(0, Math.min(safeInsets.bottom, safeInsets.bottom - bottomOffset));
 
-        safeAreaMarginsChanged(Insets.of(left, top, right, bottom), id);
+        safeAreaMarginsChanged(Insets.of(left, top, right, bottom), getId());
     }
 
     private int actionBarHeight()
@@ -231,15 +275,40 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
         return m_actionBarHeight;
     }
 
-    @UsedFromNativeCode
-    void setVisible(boolean visible) {
-        QtNative.runAction(() -> setVisibility(visible ? View.VISIBLE : View.INVISIBLE));
+    @Override
+    public void onSurfaceCreated(Surface surface)
+    {
+        m_surface = surface;
+        surfaceCreated(getId(), surface);
     }
 
     @Override
-    public void onSurfaceChanged(Surface surface)
+    public void onSurfaceRedrawNeeded(Runnable drawingFinished)
     {
-        setSurface(getId(), surface);
+        surfaceRedrawNeeded(getId(), drawingFinished);
+    }
+
+    @Override
+    public void onSurfaceDestroyed(Runnable surfaceReleased)
+    {
+        m_surface = null;
+        if (m_nativeSurfaceRetired) {
+            surfaceReleased.run();
+            return;
+        }
+        m_pendingSurfaceReleases.add(surfaceReleased);
+        surfaceDestroyed(getId(), () -> {
+            if (m_pendingSurfaceReleases.remove(surfaceReleased))
+                surfaceReleased.run();
+        });
+    }
+
+    // Lets the Qt GUI thread fetch the current Surface synchronously instead
+    // of waiting for the queued surfaceCreated dispatch to land.
+    @UsedFromNativeCode
+    Surface getSurface()
+    {
+        return m_surface;
     }
 
     @Override
@@ -300,48 +369,136 @@ class QtWindow extends QtLayout implements QtSurfaceInterface {
             m_parentWindow.removeChildWindow(getId());
     }
 
-    @UsedFromNativeCode
-    void createSurface(final boolean onTop,
-                              final int imageDepth, final boolean isOpaque,
-                              final int surfaceContainerType) // TODO constant for type
-    {
-        QtNative.runAction(()-> {
-            if (m_surfaceContainer != null)
-                removeView(m_surfaceContainer);
+    // Qt's latest values, applied together once per UI thread turn, so the
+    // view system never lays out an intermediate state. Guarded by this.
+    private int m_x, m_y, m_width, m_height;
+    private boolean m_visible;
+    private boolean m_needsSurface, m_surfaceOnTop, m_surfaceOpaque;
+    private int m_surfaceContainerType;
+    private final Runnable m_applyUpdate = this::applyUpdate;
 
-            if (surfaceContainerType == 0) {
-                m_surfaceContainer = new QtSurface(getContext(), QtWindow.this,
-                                                   onTop, imageDepth);
-            } else {
-                m_surfaceContainer = new QtTextureView(getContext(), QtWindow.this, isOpaque);
-            }
-             m_surfaceContainer.setLayoutParams(new QtLayout.LayoutParams(
-                                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                                        ViewGroup.LayoutParams.MATCH_PARENT));
-            // The surface container of this window will be added as the first of the stack.
-            // All other views are stacked based on the order they are created.
-            addView(m_surfaceContainer, 0);
-        });
+    @UsedFromNativeCode
+    void configureSurface(boolean onTop, boolean isOpaque, int containerType)
+    {
+        synchronized (this) {
+            m_needsSurface = true;
+            m_surfaceOnTop = onTop;
+            m_surfaceOpaque = isOpaque;
+            m_surfaceContainerType = containerType;
+        }
+    }
+
+    @UsedFromNativeCode
+    void updateWindow(int x, int y, int width, int height, boolean visible)
+    {
+        synchronized (this) {
+            m_x = x;
+            m_y = y;
+            m_width = width;
+            m_height = height;
+            m_visible = visible;
+        }
+        removeCallbacks(m_applyUpdate);
+        post(m_applyUpdate);
+    }
+
+    private void applyUpdate()
+    {
+        final int x, y, width, height, containerType;
+        final boolean visible, needsSurface, onTop, isOpaque;
+        synchronized (this) {
+            x = m_x;
+            y = m_y;
+            width = m_width;
+            height = m_height;
+            visible = m_visible;
+            needsSurface = m_needsSurface;
+            onTop = m_surfaceOnTop;
+            isOpaque = m_surfaceOpaque;
+            containerType = m_surfaceContainerType;
+        }
+        if (getContext() instanceof QtActivityBase && !hasLayoutGeometry(x, y, width, height))
+            setLayoutParams(new QtLayout.LayoutParams(width, height, x, y));
+        // Added after the geometry, so the first Surface has the final size.
+        if (visible && needsSurface && m_surfaceContainer == null)
+            addSurfaceContainer(onTop, isOpaque, containerType);
+        final boolean shown = visible && getVisibility() != View.VISIBLE;
+        setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        // A hidden view reports nothing, so report once when shown.
+        if (shown)
+            requestLayout();
+    }
+
+    private boolean hasLayoutGeometry(int x, int y, int w, int h)
+    {
+        if (!(getLayoutParams() instanceof QtLayout.LayoutParams))
+            return false;
+        QtLayout.LayoutParams params = (QtLayout.LayoutParams) getLayoutParams();
+        return params.x == x && params.y == y && params.width == w && params.height == h;
+    }
+
+    private void addSurfaceContainer(boolean onTop, boolean isOpaque, int surfaceContainerType)
+    {
+        if (surfaceContainerType == 0)
+            m_surfaceContainer = new QtSurface(getContext(), QtWindow.this, onTop, 32);
+        else
+            m_surfaceContainer = new QtTextureView(getContext(), QtWindow.this, isOpaque);
+        m_surfaceContainer.setLayoutParams(new QtLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // The surface container of this window will be added as the first of the stack.
+        // All other views are stacked based on the order they are created.
+        addView(m_surfaceContainer, 0);
     }
 
     @UsedFromNativeCode
     void destroySurface()
     {
-        QtNative.runAction(()-> {
+        QtNative.runAction(this::destroySurfaceOnUiThread, false);
+    }
+
+    private void destroySurfaceOnUiThread()
+    {
+        // Native teardown precedes this action, including delayed callbacks.
+        m_nativeSurfaceRetired = true;
+        Throwable removalFailure = null;
+        try {
             if (m_surfaceContainer != null) {
                 removeView(m_surfaceContainer);
                 m_surfaceContainer = null;
-                }
-        }, false);
+            }
+        } catch (RuntimeException | Error failure) {
+            removalFailure = failure;
+            throw failure;
+        } finally {
+            try {
+                releasePendingSurfaces();
+            } catch (RuntimeException | Error failure) {
+                if (removalFailure == null)
+                    throw failure;
+                if (removalFailure != failure)
+                    removalFailure.addSuppressed(failure);
+            }
+        }
     }
 
-    @UsedFromNativeCode
-    void setGeometry(final int x, final int y, final int w, final int h)
+    private void releasePendingSurfaces()
     {
-        QtNative.runAction(()-> {
-            if (getContext() instanceof QtActivityBase)
-                setLayoutParams(new QtLayout.LayoutParams(w, h, x, y));
-        });
+        Throwable firstFailure = null;
+        Runnable released;
+        while ((released = m_pendingSurfaceReleases.poll()) != null) {
+            try {
+                released.run();
+            } catch (RuntimeException | Error failure) {
+                if (firstFailure == null)
+                    firstFailure = failure;
+                else if (firstFailure != failure)
+                    firstFailure.addSuppressed(failure);
+            }
+        }
+        if (firstFailure instanceof RuntimeException)
+            throw (RuntimeException) firstFailure;
+        if (firstFailure instanceof Error)
+            throw (Error) firstFailure;
     }
 
     void addChildWindow(QtWindow window)

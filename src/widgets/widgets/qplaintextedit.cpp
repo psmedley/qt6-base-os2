@@ -1584,7 +1584,7 @@ void QPlainTextEdit::timerEvent(QTimerEvent *e)
         if (delta >= 0) {
             if (delta < 7)
                 delta = 7;
-            int timeout = 4900 / (delta * delta);
+            const auto timeout = std::chrono::milliseconds(4900 / (delta * delta));
             d->autoScrollTimer.start(timeout, this);
 
             if (deltaY > 0)
@@ -2089,7 +2089,7 @@ QVariant QPlainTextEdit::inputMethodQuery(Qt::InputMethodQuery query, QVariant a
         break;
     }
 
-    const QPointF offset = contentOffset();
+    const QPointF offset = contentOffset() + d->viewport->mapTo(this, QPointF());
     switch (argument.userType()) {
     case QMetaType::QRectF:
         argument = argument.toRectF().translated(-offset);

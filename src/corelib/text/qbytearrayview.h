@@ -288,7 +288,7 @@ public:
 
     [[nodiscard]] bool startsWith(QByteArrayView other) const noexcept
     {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
         if (__builtin_constant_p(other.m_size) && other.m_size == 1)
             return startsWith(other.front());
 #endif
@@ -299,7 +299,7 @@ public:
 
     [[nodiscard]] bool endsWith(QByteArrayView other) const noexcept
     {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
         if (__builtin_constant_p(other.m_size) && other.m_size == 1)
             return endsWith(other.front());
 #endif
@@ -310,7 +310,7 @@ public:
 
     [[nodiscard]] qsizetype indexOf(QByteArrayView a, qsizetype from = 0) const noexcept
     {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
         if (__builtin_constant_p(a.m_size) && a.m_size == 1)
             return indexOf(a.front(), from);
 #endif
@@ -328,7 +328,7 @@ public:
     { return lastIndexOf(a, size()); }
     [[nodiscard]] qsizetype lastIndexOf(QByteArrayView a, qsizetype from) const noexcept
     {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
         if (__builtin_constant_p(a.m_size) && a.m_size == 1)
             return lastIndexOf(a.front(), from);
 #endif
@@ -339,7 +339,7 @@ public:
 
     [[nodiscard]] qsizetype count(QByteArrayView a) const noexcept
     {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
         if (__builtin_constant_p(a.m_size) && a.m_size == 1)
             return count(a.front());
 #endif
@@ -457,7 +457,7 @@ template<typename QByteArrayLike,
 
 inline int QByteArrayView::compare(QByteArrayView a) const noexcept
 {
-#if defined(Q_CC_GNU) || __has_builtin(__builtin_constant_p)
+#if (!defined(Q_CC_GNU_ONLY) || Q_CC_GNU_ONLY >= 1700) && __has_builtin(__builtin_constant_p)
     if (__builtin_constant_p(a.m_size) && a.m_size == 1) {
         if (isEmpty())
             return -1;
@@ -484,15 +484,16 @@ inline quint16 qChecksum(const char *s, qsizetype len,
 
 qsizetype QtPrivate::findByteArray(QByteArrayView haystack, qsizetype from, char needle) noexcept
 {
-    if (from < -haystack.size()) // from < 0 && abs(from) > haystack.size(), avoiding overflow
-        return -1;
+    const qsizetype size = haystack.size();
     if (from < 0)
-        from = from + haystack.size();
-    if (from < haystack.size()) {
+        from += size;
+    if (size_t(from) < size_t(size)) {
         const char *const b = haystack.data();
-        if (const auto n = static_cast<const char *>(
-                    memchr(b + from, needle, static_cast<size_t>(haystack.size() - from)))) {
-            return n - b;
+        const auto n = static_cast<const char *>(memchr(b + from, needle, size_t(size - from)));
+        if (n) {
+            qsizetype ret = n - b;
+            Q_PRESUME(ret >= 0);
+            return ret;
         }
     }
     return -1;
@@ -507,7 +508,12 @@ qsizetype QtPrivate::lastIndexOf(QByteArrayView haystack, qsizetype from, uchar 
 
     const char *const b = haystack.data();
     const void *n = b ? qmemrchr(b, needle, from + 1) : nullptr;
-    return n ? static_cast<const char *>(n) - b : -1;
+    if (auto ptr = static_cast<const char *>(n)) {
+        qsizetype ret = ptr - b;
+        Q_PRESUME(ret >= 0);
+        return ret;
+    }
+    return -1;
 }
 
 QT_END_NAMESPACE

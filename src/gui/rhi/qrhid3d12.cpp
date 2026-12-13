@@ -208,6 +208,18 @@ static inline QD3D12RenderTargetData *rtData(QRhiRenderTarget *rt)
     Q_UNREACHABLE_RETURN(nullptr);
 }
 
+static D3D12_MESSAGE_ID qd3d12_suppressed_messages[] = {
+    // there is no way of knowing the clear color upfront
+    D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
+    // same for the depth-stencil clear values
+    D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
+    // we have no control over viewport and scissor rects
+    D3D12_MESSAGE_ID_DRAW_EMPTY_SCISSOR_RECTANGLE,
+    // a miss in the pipeline library is perfectly normal, it just means the
+    // pipeline state has to be built now
+    D3D12_MESSAGE_ID_LOADPIPELINE_NAMENOTFOUND
+};
+
 #ifdef QRHI_D3D12_INFOQUEUE1_AVAILABLE
 static void __stdcall qd3d12_message_callback(D3D12_MESSAGE_CATEGORY category,
                                               D3D12_MESSAGE_SEVERITY severity,
@@ -222,11 +234,9 @@ static void __stdcall qd3d12_message_callback(D3D12_MESSAGE_CATEGORY category,
     // filtering the storage filter does.
     if (severity == D3D12_MESSAGE_SEVERITY_INFO)
         return;
-    if (id == D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE
-            || id == D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE
-            || id == D3D12_MESSAGE_ID_DRAW_EMPTY_SCISSOR_RECTANGLE)
-    {
-        return;
+    for (D3D12_MESSAGE_ID suppressedId : qd3d12_suppressed_messages) {
+        if (id == suppressedId)
+            return;
     }
 
     // Called on the thread that made the offending call, from within the D3D12
@@ -392,16 +402,8 @@ bool QRhiD3D12::create(QRhi::Flags flags)
                 infoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, true);
             }
             D3D12_INFO_QUEUE_FILTER filter = {};
-            D3D12_MESSAGE_ID suppressedMessages[3] = {
-                // there is no way of knowing the clear color upfront
-                D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
-                // same for the depth-stencil clear values
-                D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
-                // we have no control over viewport and scissor rects
-                D3D12_MESSAGE_ID_DRAW_EMPTY_SCISSOR_RECTANGLE
-            };
-            filter.DenyList.NumIDs = 3;
-            filter.DenyList.pIDList = suppressedMessages;
+            filter.DenyList.NumIDs = UINT(std::size(qd3d12_suppressed_messages));
+            filter.DenyList.pIDList = qd3d12_suppressed_messages;
             // Setting the filter would enable Info messages (e.g. about
             // resource creation) which we don't need.
             D3D12_MESSAGE_SEVERITY infoSev = D3D12_MESSAGE_SEVERITY_INFO;
@@ -1069,7 +1071,7 @@ void QRhiD3D12::setQueueSubmitParams(QRhiNativeHandles *)
 
 void QRhiD3D12::releaseCachedResources()
 {
-    shaderBytecodeCache.data.clear();
+    shaderBytecodeCache.clear();
 }
 
 // The pipeline library identifies pipelines by name, so we need a key that
@@ -3334,13 +3336,6 @@ void QD3D12ResourceBarrierGenerator::enqueueUavBarrier(QD3D12CommandBuffer *cbD,
     }
 }
 
-void QD3D12ShaderBytecodeCache::insertWithCapacityLimit(const QRhiShaderStage &key, const Shader &s)
-{
-    if (data.count() >= QRhiD3D12::MAX_SHADER_CACHE_ENTRIES)
-        data.clear();
-    data.insert(key, s);
-}
-
 bool QD3D12ShaderVisibleDescriptorHeap::create(ID3D12Device *device,
                                                D3D12_DESCRIPTOR_HEAP_TYPE type,
                                                quint32 perFrameDescriptorCount)
@@ -4373,194 +4368,193 @@ void QRhiD3D12::enqueueResourceUpdates(QD3D12CommandBuffer *cbD, QRhiResourceUpd
                 continue;
             barrierGen.addTransitionBarrier(texD->handle, D3D12_RESOURCE_STATE_COPY_DEST);
             barrierGen.enqueueBufferedTransitionBarriers(cbD);
-            for (int layer = 0, maxLayer = u.subresDesc.size(); layer < maxLayer; ++layer) {
-                for (int level = 0; level < QRhi::MAX_MIP_LEVELS; ++level) {
-                    for (const QRhiTextureSubresourceUploadDescription &subresDesc : std::as_const(u.subresDesc[layer][level])) {
-                        D3D12_SUBRESOURCE_FOOTPRINT footprint = {};
-                        footprint.Format = res->desc.Format;
-                        footprint.Depth = 1;
-                        quint32 totalBytes = 0;
+            for (const auto &subres : u.subresDesc) {
+                const int layer = subres.layer;
+                const int level = subres.level;
+                const QRhiTextureSubresourceUploadDescription &subresDesc(subres.desc);
+                D3D12_SUBRESOURCE_FOOTPRINT footprint = {};
+                footprint.Format = res->desc.Format;
+                footprint.Depth = 1;
+                quint32 totalBytes = 0;
 
-                        QSize subresSize = subresDesc.sourceSize().isEmpty() ? q->sizeForMipLevel(level, texD->m_pixelSize)
-                                                                             : subresDesc.sourceSize();
-                        const QPoint srcPos = subresDesc.sourceTopLeft();
-                        QPoint dstPos = subresDesc.destinationTopLeft();
+                QSize subresSize = subresDesc.sourceSize().isEmpty() ? q->sizeForMipLevel(level, texD->m_pixelSize)
+                                                                     : subresDesc.sourceSize();
+                const QPoint srcPos = subresDesc.sourceTopLeft();
+                QPoint dstPos = subresDesc.destinationTopLeft();
 
-                        if (subresDesc.image().isNull()
-                            && !subresDesc.data().isEmpty()
-                            && !isCompressedFormat(texD->m_format))
-                        {
-                            subresSize = clampedSubResourceUploadSize(subresSize, dstPos, level, texD->m_pixelSize);
-                            quint32 bytesPerPixel = 0;
-                            textureFormatInfo(texD->m_format, subresSize, nullptr, nullptr, &bytesPerPixel);
-                            subresSize = clampedSubResourceUploadSizeForSourceData(subresSize,
-                                                                                   subresDesc.dataStride(),
-                                                                                   bytesPerPixel,
-                                                                                   subresDesc.data().size());
-                            if (subresSize.isEmpty())
-                                continue;
-                        }
+                if (subresDesc.image().isNull()
+                    && !subresDesc.data().isEmpty()
+                    && !isCompressedFormat(texD->m_format))
+                {
+                    subresSize = clampedSubResourceUploadSize(subresSize, dstPos, level, texD->m_pixelSize);
+                    quint32 bytesPerPixel = 0;
+                    textureFormatInfo(texD->m_format, subresSize, nullptr, nullptr, &bytesPerPixel);
+                    subresSize = clampedSubResourceUploadSizeForSourceData(subresSize,
+                                                                           subresDesc.dataStride(),
+                                                                           bytesPerPixel,
+                                                                           subresDesc.data().size());
+                    if (subresSize.isEmpty())
+                        continue;
+                }
 
-                        if (!subresDesc.image().isNull()) {
-                            const QImage img = subresDesc.image();
-                            const int bpl = img.bytesPerLine();
-                            footprint.RowPitch = aligned<UINT>(bpl, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-                            totalBytes = footprint.RowPitch * img.height();
-                        } else if (!subresDesc.data().isEmpty() && isCompressedFormat(texD->m_format)) {
-                            QSize blockDim;
-                            quint32 bpl = 0;
-                            compressedFormatInfo(texD->m_format, subresSize, &bpl, nullptr, &blockDim);
-                            footprint.RowPitch = aligned<UINT>(bpl, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-                            const int rowCount = aligned(subresSize.height(), blockDim.height()) / blockDim.height();
-                            totalBytes = footprint.RowPitch * rowCount;
-                        } else if (!subresDesc.data().isEmpty()) {
-                            quint32 bpl = 0;
-                            if (subresDesc.dataStride())
-                                bpl = subresDesc.dataStride();
-                            else
-                                textureFormatInfo(texD->m_format, subresSize, &bpl, nullptr, nullptr);
-                            footprint.RowPitch = aligned<UINT>(bpl, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-                            totalBytes = footprint.RowPitch * subresSize.height();
-                        } else {
-                            qWarning("Invalid texture upload for %p layer=%d mip=%d", texD, layer, level);
-                            continue;
-                        }
+                if (!subresDesc.image().isNull()) {
+                    const QImage img = subresDesc.image();
+                    const int bpl = img.bytesPerLine();
+                    footprint.RowPitch = aligned<UINT>(bpl, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                    totalBytes = footprint.RowPitch * img.height();
+                } else if (!subresDesc.data().isEmpty() && isCompressedFormat(texD->m_format)) {
+                    QSize blockDim;
+                    quint32 bpl = 0;
+                    compressedFormatInfo(texD->m_format, subresSize, &bpl, nullptr, &blockDim);
+                    footprint.RowPitch = aligned<UINT>(bpl, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                    const int rowCount = aligned(subresSize.height(), blockDim.height()) / blockDim.height();
+                    totalBytes = footprint.RowPitch * rowCount;
+                } else if (!subresDesc.data().isEmpty()) {
+                    quint32 bpl = 0;
+                    if (subresDesc.dataStride())
+                        bpl = subresDesc.dataStride();
+                    else
+                        textureFormatInfo(texD->m_format, subresSize, &bpl, nullptr, nullptr);
+                    footprint.RowPitch = aligned<UINT>(bpl, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                    totalBytes = footprint.RowPitch * subresSize.height();
+                } else {
+                    qWarning("Invalid texture upload for %p layer=%d mip=%d", texD, layer, level);
+                    continue;
+                }
 
-                        const quint32 allocSize = QD3D12StagingArea::allocSizeForArray(totalBytes, 1);
-                        QD3D12StagingArea::Allocation stagingAlloc;
-                        recordSmallStagingAreaDemand(allocSize);
-                        if (smallStagingAreas[currentFrameSlot].remainingCapacity() >= allocSize)
-                            stagingAlloc = smallStagingAreas[currentFrameSlot].get(allocSize);
+                const quint32 allocSize = QD3D12StagingArea::allocSizeForArray(totalBytes, 1);
+                QD3D12StagingArea::Allocation stagingAlloc;
+                recordSmallStagingAreaDemand(allocSize);
+                if (smallStagingAreas[currentFrameSlot].remainingCapacity() >= allocSize)
+                    stagingAlloc = smallStagingAreas[currentFrameSlot].get(allocSize);
 
-                        std::optional<QD3D12StagingArea> ownStagingArea;
-                        if (!stagingAlloc.isValid()) {
-                            ownStagingArea = QD3D12StagingArea();
-                            if (!ownStagingArea->create(this, allocSize, D3D12_HEAP_TYPE_UPLOAD))
-                                continue;
-                            stagingAlloc = ownStagingArea->get(allocSize);
-                            if (!stagingAlloc.isValid()) {
-                                ownStagingArea->destroy();
-                                continue;
-                            }
-                        }
-
-                        D3D12_TEXTURE_COPY_LOCATION dst;
-                        dst.pResource = res->resource;
-                        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                        dst.SubresourceIndex = calcSubresource(UINT(level), is3D ? 0u : UINT(layer), texD->mipLevelCount);
-                        D3D12_TEXTURE_COPY_LOCATION src;
-                        src.pResource = stagingAlloc.buffer;
-                        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                        src.PlacedFootprint.Offset = stagingAlloc.bufferOffset;
-
-                        D3D12_BOX srcBox; // back, right, bottom are exclusive
-
-                        if (!subresDesc.image().isNull()) {
-                            const QImage img = subresDesc.image();
-                            const int bpc = qMax(1, img.depth() / 8);
-                            const int bpl = img.bytesPerLine();
-
-                            QSize size = subresDesc.sourceSize().isEmpty() ? img.size() : subresDesc.sourceSize();
-                            size.setWidth(qMin(size.width(), img.width() - srcPos.x()));
-                            size.setHeight(qMin(size.height(), img.height() - srcPos.y()));
-                            size = clampedSubResourceUploadSize(size, dstPos, level, texD->m_pixelSize);
-
-                            footprint.Width = size.width();
-                            footprint.Height = size.height();
-
-                            srcBox.left = 0;
-                            srcBox.top = 0;
-                            srcBox.right = UINT(size.width());
-                            srcBox.bottom = UINT(size.height());
-                            srcBox.front = 0;
-                            srcBox.back = 1;
-
-                            const uchar *imgPtr = img.constBits();
-                            const quint32 lineBytes = size.width() * bpc;
-                            for (int y = 0, h = size.height(); y < h; ++y) {
-                                memcpy(stagingAlloc.p + y * footprint.RowPitch,
-                                       imgPtr + srcPos.x() * bpc + (y + srcPos.y()) * bpl,
-                                       lineBytes);
-                            }
-                        } else if (!subresDesc.data().isEmpty() && isCompressedFormat(texD->m_format)) {
-                            QSize blockDim;
-                            quint32 bpl = 0;
-                            compressedFormatInfo(texD->m_format, subresSize, &bpl, nullptr, &blockDim);
-                            // x and y must be multiples of the block width and height
-                            dstPos.setX(aligned(dstPos.x(), blockDim.width()));
-                            dstPos.setY(aligned(dstPos.y(), blockDim.height()));
-
-                            srcBox.left = 0;
-                            srcBox.top = 0;
-                            // width and height must be multiples of the block width and height
-                            srcBox.right = aligned(subresSize.width(), blockDim.width());
-                            srcBox.bottom = aligned(subresSize.height(), blockDim.height());
-
-                            srcBox.front = 0;
-                            srcBox.back = 1;
-
-                            footprint.Width = aligned(subresSize.width(), blockDim.width());
-                            footprint.Height = aligned(subresSize.height(), blockDim.height());
-
-                            const quint32 copyBytes = qMin(bpl, footprint.RowPitch);
-                            const QByteArray imgData = subresDesc.data();
-                            const char *imgPtr = imgData.constData();
-                            const int rowCount = aligned(subresSize.height(), blockDim.height()) / blockDim.height();
-                            for (int y = 0; y < rowCount; ++y) {
-                                const quint64 srcOffset = quint64(y) * bpl;
-                                if (srcOffset >= quint64(imgData.size()))
-                                    break;
-                                const quint32 n = quint32(qMin(quint64(copyBytes),
-                                                               quint64(imgData.size()) - srcOffset));
-                                memcpy(stagingAlloc.p + y * footprint.RowPitch, imgPtr + srcOffset, n);
-                            }
-                        } else if (!subresDesc.data().isEmpty()) {
-                            srcBox.left = 0;
-                            srcBox.top = 0;
-                            srcBox.right = subresSize.width();
-                            srcBox.bottom = subresSize.height();
-                            srcBox.front = 0;
-                            srcBox.back = 1;
-
-                            footprint.Width = subresSize.width();
-                            footprint.Height = subresSize.height();
-
-                            quint32 bpl = 0;
-                            if (subresDesc.dataStride())
-                                bpl = subresDesc.dataStride();
-                            else
-                                textureFormatInfo(texD->m_format, subresSize, &bpl, nullptr, nullptr);
-
-                            const quint32 copyBytes = qMin(bpl, footprint.RowPitch);
-                            const QByteArray data = subresDesc.data();
-                            const char *imgPtr = data.constData();
-                            for (int y = 0, h = subresSize.height(); y < h; ++y) {
-                                // subresSize is bounded above, but copyBytes is the full bpl
-                                // for a padded dataStride(), so the last row would still read
-                                // past the data: a stride pads only *between* rows, and the
-                                // caller is not required to supply trailing padding.
-                                const quint64 srcOffset = quint64(y) * bpl;
-                                if (srcOffset >= quint64(data.size()))
-                                    break;
-                                const quint32 n = quint32(qMin(quint64(copyBytes),
-                                                               quint64(data.size()) - srcOffset));
-                                memcpy(stagingAlloc.p + y * footprint.RowPitch, imgPtr + srcOffset, n);
-                            }
-                        }
-
-                        src.PlacedFootprint.Footprint = footprint;
-
-                        cbD->cmdList->CopyTextureRegion(&dst,
-                                                        UINT(dstPos.x()),
-                                                        UINT(dstPos.y()),
-                                                        is3D ? UINT(layer) : 0u,
-                                                        &src,
-                                                        &srcBox);
-
-                        if (ownStagingArea.has_value())
-                            ownStagingArea->destroyWithDeferredRelease(&releaseQueue);
+                std::optional<QD3D12StagingArea> ownStagingArea;
+                if (!stagingAlloc.isValid()) {
+                    ownStagingArea = QD3D12StagingArea();
+                    if (!ownStagingArea->create(this, allocSize, D3D12_HEAP_TYPE_UPLOAD))
+                        continue;
+                    stagingAlloc = ownStagingArea->get(allocSize);
+                    if (!stagingAlloc.isValid()) {
+                        ownStagingArea->destroy();
+                        continue;
                     }
                 }
+
+                D3D12_TEXTURE_COPY_LOCATION dst;
+                dst.pResource = res->resource;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = calcSubresource(UINT(level), is3D ? 0u : UINT(layer), texD->mipLevelCount);
+                D3D12_TEXTURE_COPY_LOCATION src;
+                src.pResource = stagingAlloc.buffer;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint.Offset = stagingAlloc.bufferOffset;
+
+                D3D12_BOX srcBox; // back, right, bottom are exclusive
+
+                if (!subresDesc.image().isNull()) {
+                    const QImage img = subresDesc.image();
+                    const int bpc = qMax(1, img.depth() / 8);
+                    const int bpl = img.bytesPerLine();
+
+                    QSize size = subresDesc.sourceSize().isEmpty() ? img.size() : subresDesc.sourceSize();
+                    size.setWidth(qMin(size.width(), img.width() - srcPos.x()));
+                    size.setHeight(qMin(size.height(), img.height() - srcPos.y()));
+                    size = clampedSubResourceUploadSize(size, dstPos, level, texD->m_pixelSize);
+
+                    footprint.Width = size.width();
+                    footprint.Height = size.height();
+
+                    srcBox.left = 0;
+                    srcBox.top = 0;
+                    srcBox.right = UINT(size.width());
+                    srcBox.bottom = UINT(size.height());
+                    srcBox.front = 0;
+                    srcBox.back = 1;
+
+                    const uchar *imgPtr = img.constBits();
+                    const quint32 lineBytes = size.width() * bpc;
+                    for (int y = 0, h = size.height(); y < h; ++y) {
+                        memcpy(stagingAlloc.p + y * footprint.RowPitch,
+                               imgPtr + srcPos.x() * bpc + (y + srcPos.y()) * bpl,
+                               lineBytes);
+                    }
+                } else if (!subresDesc.data().isEmpty() && isCompressedFormat(texD->m_format)) {
+                    QSize blockDim;
+                    quint32 bpl = 0;
+                    compressedFormatInfo(texD->m_format, subresSize, &bpl, nullptr, &blockDim);
+                    // x and y must be multiples of the block width and height
+                    dstPos.setX(aligned(dstPos.x(), blockDim.width()));
+                    dstPos.setY(aligned(dstPos.y(), blockDim.height()));
+
+                    srcBox.left = 0;
+                    srcBox.top = 0;
+                    // width and height must be multiples of the block width and height
+                    srcBox.right = aligned(subresSize.width(), blockDim.width());
+                    srcBox.bottom = aligned(subresSize.height(), blockDim.height());
+
+                    srcBox.front = 0;
+                    srcBox.back = 1;
+
+                    footprint.Width = aligned(subresSize.width(), blockDim.width());
+                    footprint.Height = aligned(subresSize.height(), blockDim.height());
+
+                    const quint32 copyBytes = qMin(bpl, footprint.RowPitch);
+                    const QByteArray imgData = subresDesc.data();
+                    const char *imgPtr = imgData.constData();
+                    const int rowCount = aligned(subresSize.height(), blockDim.height()) / blockDim.height();
+                    for (int y = 0; y < rowCount; ++y) {
+                        const quint64 srcOffset = quint64(y) * bpl;
+                        if (srcOffset >= quint64(imgData.size()))
+                            break;
+                        const quint32 n = quint32(qMin(quint64(copyBytes),
+                                                       quint64(imgData.size()) - srcOffset));
+                        memcpy(stagingAlloc.p + y * footprint.RowPitch, imgPtr + srcOffset, n);
+                    }
+                } else if (!subresDesc.data().isEmpty()) {
+                    srcBox.left = 0;
+                    srcBox.top = 0;
+                    srcBox.right = subresSize.width();
+                    srcBox.bottom = subresSize.height();
+                    srcBox.front = 0;
+                    srcBox.back = 1;
+
+                    footprint.Width = subresSize.width();
+                    footprint.Height = subresSize.height();
+
+                    quint32 bpl = 0;
+                    if (subresDesc.dataStride())
+                        bpl = subresDesc.dataStride();
+                    else
+                        textureFormatInfo(texD->m_format, subresSize, &bpl, nullptr, nullptr);
+
+                    const quint32 copyBytes = qMin(bpl, footprint.RowPitch);
+                    const QByteArray data = subresDesc.data();
+                    const char *imgPtr = data.constData();
+                    for (int y = 0, h = subresSize.height(); y < h; ++y) {
+                        // subresSize is bounded above, but copyBytes is the full bpl
+                        // for a padded dataStride(), so the last row would still read
+                        // past the data: a stride pads only *between* rows, and the
+                        // caller is not required to supply trailing padding.
+                        const quint64 srcOffset = quint64(y) * bpl;
+                        if (srcOffset >= quint64(data.size()))
+                            break;
+                        const quint32 n = quint32(qMin(quint64(copyBytes),
+                                                       quint64(data.size()) - srcOffset));
+                        memcpy(stagingAlloc.p + y * footprint.RowPitch, imgPtr + srcOffset, n);
+                    }
+                }
+
+                src.PlacedFootprint.Footprint = footprint;
+
+                cbD->cmdList->CopyTextureRegion(&dst,
+                                                UINT(dstPos.x()),
+                                                UINT(dstPos.y()),
+                                                is3D ? UINT(layer) : 0u,
+                                                &src,
+                                                &srcBox);
+
+                if (ownStagingArea.has_value())
+                    ownStagingArea->destroyWithDeferredRelease(&releaseQueue);
             }
         } else if (u.type == QRhiResourceUpdateBatchPrivate::TextureOp::Copy) {
             Q_ASSERT(u.src && u.dst);
@@ -7447,6 +7441,16 @@ QD3D12SwapChain::~QD3D12SwapChain()
 
 void QD3D12SwapChain::destroy()
 {
+    if (dcompVisual) {
+        dcompVisual->Release();
+        dcompVisual = nullptr;
+    }
+
+    if (dcompTarget) {
+        dcompTarget->Release();
+        dcompTarget = nullptr;
+    }
+
     if (!swapChain)
         return;
 
@@ -7466,16 +7470,6 @@ void QD3D12SwapChain::destroy()
         if (fr.cmdList)
             fr.cmdList->Release();
         fr = {};
-    }
-
-    if (dcompVisual) {
-        dcompVisual->Release();
-        dcompVisual = nullptr;
-    }
-
-    if (dcompTarget) {
-        dcompTarget->Release();
-        dcompTarget = nullptr;
     }
 
     if (frameLatencyWaitableObject) {

@@ -3,8 +3,7 @@
 
 #include "qohosabilitycontext_p.h"
 
-#include <QtHarmonyExtras/private/qohosenums_p.h>
-#include <QtHarmonyExtras/private/qohosjsenv_p.h>
+#include <QtHarmonyExtras/private/qohosharmonyextrasenums_p.h>
 #include <QtHarmonyExtras/private/qohosoperationstatus_p.h>
 #include <QtHarmonyExtras/private/qohossharekit_p.h>
 #include <QtHarmonyExtras/private/qohosstartoptions_p.h>
@@ -16,12 +15,14 @@
 #include <QtGui/private/qohosimageconversions_p.h>
 
 #include <QtCore/qeventloop.h>
+#include <QtCore/qglobalstatic.h>
 #include <QtCore/qhash.h>
 #include <QtCore/qmap.h>
 #include <QtCore/qrandom.h>
 #include <QtCore/qsharedpointer.h>
 #include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoscommon_p.h>
+#include <QtCore/private/qohosjsonconversions_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 
 #include <array>
@@ -77,7 +78,7 @@ std::optional<bool> QOhosOpenLinkOptionsImpl::appLinkingOnly() const
     return m_appLinkingOnly;
 }
 
-using OnContinueResult = QtOhos::enums::ohos::app::ability::AbilityConstant::OnContinueResult;
+using OnContinueResult = QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant::OnContinueResult;
 
 enum class AbilityOnContinueResponseStatus
 {
@@ -326,10 +327,10 @@ int QOhosOnContinueContextImpl::sourceApplicationVersionCode() const
     return m_sourceApplicationVersionCode;
 }
 
-std::optional<QtOhos::enums::ohos::app::ability::AbilityConstant::WindowMode> tryMapWindowModeToOhosOrLogWarning(
+std::optional<QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant::WindowMode> tryMapWindowModeToOhosOrLogWarning(
     QOhosStartOptionsData::WindowMode windowMode)
 {
-    namespace AbilityConstant = QtOhos::enums::ohos::app::ability::AbilityConstant;
+    namespace AbilityConstant = QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant;
     using OptionsData = QOhosStartOptionsData;
 
     switch (windowMode) {
@@ -346,10 +347,10 @@ std::optional<QtOhos::enums::ohos::app::ability::AbilityConstant::WindowMode> tr
     return {};
 }
 
-std::optional<QtOhos::enums::ohos::app::ability::contextConstant::ProcessMode> tryMapProcessModeToOhosOrLogWarning(
+std::optional<QtOhosHarmonyExtras::enums::ohos::app::ability::contextConstant::ProcessMode> tryMapProcessModeToOhosOrLogWarning(
     QOhosStartOptionsData::ProcessMode processMode)
 {
-    namespace contextConstant = QtOhos::enums::ohos::app::ability::contextConstant;
+    namespace contextConstant = QtOhosHarmonyExtras::enums::ohos::app::ability::contextConstant;
     using OptionsData = QOhosStartOptionsData;
 
     switch (processMode) {
@@ -364,10 +365,10 @@ std::optional<QtOhos::enums::ohos::app::ability::contextConstant::ProcessMode> t
     return {};
 }
 
-std::optional<QtOhos::enums::ohos::app::ability::contextConstant::StartupVisibility> tryMapStartupVisibilityToOhosOrLogWarning(
+std::optional<QtOhosHarmonyExtras::enums::ohos::app::ability::contextConstant::StartupVisibility> tryMapStartupVisibilityToOhosOrLogWarning(
     QOhosStartOptionsData::StartupVisibility startupVisibility)
 {
-    namespace contextConstant = QtOhos::enums::ohos::app::ability::contextConstant;
+    namespace contextConstant = QtOhosHarmonyExtras::enums::ohos::app::ability::contextConstant;
     using OptionsData = QOhosStartOptionsData;
 
     switch (startupVisibility) {
@@ -382,10 +383,10 @@ std::optional<QtOhos::enums::ohos::app::ability::contextConstant::StartupVisibil
     return {};
 }
 
-std::optional<QtOhos::enums::ohos::bundle::bundleManager::SupportWindowMode> tryMapSupportWindowModeToOhosOrLogWarning(
+std::optional<QtOhosHarmonyExtras::enums::ohos::bundle::bundleManager::SupportWindowMode> tryMapSupportWindowModeToOhosOrLogWarning(
     QOhosStartOptionsData::SupportWindowMode supportWindowMode)
 {
-    namespace bundleManager = QtOhos::enums::ohos::bundle::bundleManager;
+    namespace bundleManager = QtOhosHarmonyExtras::enums::ohos::bundle::bundleManager;
     using OptionsData = QOhosStartOptionsData;
 
     switch (supportWindowMode) {
@@ -424,7 +425,7 @@ QNapi::Object makeJsCompletionHandler(
             QNapi::String messageValue;
             cbInfo.getLeadingArgs(Q_FUNC_INFO, elementNameObj, messageValue);
 
-            const QJsonObject elementName = QOhosJsEnv::fromNapiValue<QJsonObject>(elementNameObj);
+            const QJsonObject elementName = QtOhos::mapNapiObjectToJsonObject(elementNameObj);
             const QString message = QString::fromStdString(messageValue);
 
             QtOhos::invokeInQtThread(
@@ -513,7 +514,7 @@ QNapi::Object convertStartOptionsToNapiObject(
                         {
                             "type",
                             jsState.mapOhosEnumToJs(
-                                QtOhos::enums::ohos::window::AnimationType::FADE_IN_OUT),
+                                QtOhosHarmonyExtras::enums::ohos::window::AnimationType::FADE_IN_OUT),
                         }
                     }));
         }
@@ -571,7 +572,7 @@ void requestStartAbilityForResult(
                 return;
             }
 
-            auto arguments = std::vector<QNapi::ValueWrapper>{QOhosJsEnv::toNapiValue(jsState.env(), wantJson)};
+            auto arguments = std::vector<QNapi::ValueWrapper>{QtOhos::mapJsonObjectToNapiObject(jsState.env(), wantJson)};
             if (options.has_value())
                 arguments.push_back(convertStartOptionsToNapiObject(jsState, options.value()));
 
@@ -583,7 +584,7 @@ void requestStartAbilityForResult(
 
                     auto wantOrEmpty = QNapi::getOptionalPropOrEmpty<QNapi::Object>(abilityResult, "want");
                     auto jsonWant = !wantOrEmpty.IsEmpty()
-                        ? std::optional<QJsonObject>(QOhosJsEnv::fromNapiValue<QJsonObject>(wantOrEmpty))
+                        ? std::optional<QJsonObject>(QtOhos::mapNapiObjectToJsonObject(wantOrEmpty))
                         : std::nullopt;
 
                     context->resultConsumerQtContextRef.visitInQtThreadIfAlive(
@@ -652,6 +653,8 @@ public:
 
     void setContinuationActive(bool continuationActive) override;
 };
+
+Q_GLOBAL_STATIC(QOhosDefaultAbilityContextImpl, s_defaultAbilityContextInstance)
 
 class QOhosAbilityContextImpl : public QOhosBaseAbilityContextImpl
 {
@@ -779,7 +782,7 @@ bool startAbilityByTypeImpl(const QString &appType, const QJsonObject &wantParam
                 "context.startAbilityByType(*)",
                 {
                     appType.toStdString(),
-                    QOhosJsEnv::toNapiValue(jsState.env(), wantParameters),
+                    QtOhos::mapJsonObjectToNapiObject(jsState.env(), wantParameters),
                     QNapi::makeObject(
                         jsState.env(),
                         {
@@ -855,7 +858,7 @@ bool tryOpenLinkImpl(QObject *optInstanceMainWindow, const QString &link, std::o
 
 void setContinuationActiveImpl(QObject *optInstanceMainWindow, bool continuationActive)
 {
-    using ContinueState = QtOhos::enums::ohos::app::ability::AbilityConstant::ContinueState;
+    using ContinueState = QtOhosHarmonyExtras::enums::ohos::app::ability::AbilityConstant::ContinueState;
 
     auto optInstanceMainWindowRef = optInstanceMainWindow != nullptr
         ? std::make_optional(QtOhos::QObjectThreadSafeRef(optInstanceMainWindow))
@@ -1031,7 +1034,7 @@ std::shared_ptr<OperationStatus> startAbilityImpl(
             if (mainUiAbility.IsEmpty())
                 return false;
 
-            auto arguments = std::vector<QNapi::ValueWrapper>{QOhosJsEnv::toNapiValue(jsState.env(), wantJson)};
+            auto arguments = std::vector<QNapi::ValueWrapper>{QtOhos::mapJsonObjectToNapiObject(jsState.env(), wantJson)};
             if (qpaStartOptions.has_value())
                 arguments.push_back(convertStartOptionsToNapiObject(jsState, qpaStartOptions.value()));
 
@@ -1060,8 +1063,7 @@ void startAppProcessImpl(
             auto sharedTaskPromise = QtOhos::moveToSharedPtr(std::move(taskPromise).makeChained(Q_FUNC_INFO));
             jsState.startAppProcess(
                 processId.toStdString(),
-                QNapi::checkedCast<QNapi::Object>(
-                    QOhosJsEnv::toNapiValue(jsState.env(), requestWantJson)),
+                QtOhos::mapJsonObjectToNapiObject(jsState.env(), requestWantJson),
                 startOptions,
                 [sharedTaskPromise](QOhosJsState &) {
                     (*sharedTaskPromise)();
@@ -1126,8 +1128,7 @@ AbilityContext::~AbilityContext() = default;
 */
 AbilityContext *AbilityContext::defaultInstance()
 {
-    static QOhosDefaultAbilityContextImpl instance;
-    return &instance;
+    return s_defaultAbilityContextInstance();
 }
 
 /*!

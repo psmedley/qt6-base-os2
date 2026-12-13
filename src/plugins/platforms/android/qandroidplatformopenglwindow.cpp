@@ -6,7 +6,6 @@
 #include "qandroidplatformopenglwindow.h"
 
 #include "androidjnimain.h"
-#include "qandroideventdispatcher.h"
 #include "qandroidplatformscreen.h"
 
 #include <QSurfaceFormat>
@@ -22,128 +21,55 @@
 QT_BEGIN_NAMESPACE
 
 QAndroidPlatformOpenGLWindow::QAndroidPlatformOpenGLWindow(QWindow *window, EGLDisplay display)
-    :QAndroidPlatformWindow(window), m_eglDisplay(display)
+    : QAndroidPlatformWindow(window), m_eglDisplay(display)
 { }
 
 QAndroidPlatformOpenGLWindow::~QAndroidPlatformOpenGLWindow()
 {
-    m_surfaceWaitCondition.wakeOne();
-    lockSurface();
+    // The base class destructor can't reach destroyWindowSurface().
     destroySurface();
-    clearSurface();
-    unlockSurface();
 }
 
 void QAndroidPlatformOpenGLWindow::setGeometry(const QRect &rect)
 {
     QAndroidPlatformWindow::setGeometry(rect);
 
-    QRect availableGeometry = screen()->availableGeometry();
-    if (rect.width() > 0
-            && rect.height() > 0
-            && availableGeometry.width() > 0
-            && availableGeometry.height() > 0) {
-        QWindowSystemInterface::handleExposeEvent(window(), QRect(QPoint(0, 0), rect.size()));
-    }
+    // Programmatic resizes need an expose to drive Qt-internal re-layout on
+    // widget-embedded scenes (QQuickWidget).
+    if (!rect.isEmpty() && !screen()->availableGeometry().isEmpty())
+        QWindowSystemInterface::handleExposeEvent(window(), QRegion(QRect(QPoint(), rect.size())));
 }
 
-// Called by QAndroidPlatformOpenGLContext::eglSurfaceForPlatformSurface(),
-// surface is already locked when calling this
 EGLSurface QAndroidPlatformOpenGLWindow::eglSurface(EGLConfig config)
 {
-    // Avoid early return on initial suspension unless a surface was already created.
-    // This avoids the multi‑window startup race.
-    if (m_androidSurfaceCreated &&
-        (QAndroidEventDispatcherStopper::stopped() ||
-        QGuiApplication::applicationState() == Qt::ApplicationSuspended)) {
-        qCDebug(lcQpaWindow) << "Application not active, return existing surface.";
+    if (Q_LIKELY(m_eglSurface != EGL_NO_SURFACE))
         return m_eglSurface;
-    }
-    // If we haven't called createSurface() yet, call it and wait until Android has created
-    // the Surface
-    if (!m_androidSurfaceCreated) {
-        static constexpr char funcName[] = "QAndroidPlatformOpenGLWindow::eglSurface()";
-        QtAndroidPrivate::AndroidDeadlockProtector protector(funcName);
-        if (!protector.acquire()) {
-            qFatal("Failed to acquire deadlock protector for %s.", funcName);
-            return m_eglSurface;
-        }
+    ensureNativeWindow();
+    if (!m_nativeWindow)
+        return EGL_NO_SURFACE;
 
-        createSurface();
-        qCDebug(lcQpaWindow) << "called createSurface(), waiting for Surface to be ready...";
-        m_surfaceWaitCondition.wait(&m_surfaceMutex);
-    }
-
-    if (m_eglSurface == EGL_NO_SURFACE)
-        ensureEglSurfaceCreated(config);
-
-    return m_eglSurface;
-}
-
-void QAndroidPlatformOpenGLWindow::applicationStateChanged(Qt::ApplicationState state)
-{
-    if (state <=  Qt::ApplicationHidden) {
-        lockSurface();
-        destroySurface();
-        clearSurface();
-        unlockSurface();
-    }
-    QAndroidPlatformWindow::applicationStateChanged(state);
-}
-
-// m_surfaceMutex already locked, called only by eglSurface()
-// and QAndroidPlatformOpenGLContext::swapBuffers().
-bool QAndroidPlatformOpenGLWindow::ensureEglSurfaceCreated(EGLConfig config)
-{
-    // Either no surface created, or the m_eglSurface already wraps the active Surface,
-    // so makeCurrent is NOT needed, and we should not create a new EGL surface.
-    if (!m_androidSurfaceCreated || !m_androidSurfaceObject.isValid()) {
-        qCDebug(lcQpaWindow) << "Skipping create egl on invalid or not yet created surface";
-        return false;
-    }
-
-    clearSurface();
-    m_nativeWindow = ANativeWindow_fromSurface(
-        QJniEnvironment::getJniEnv(), m_androidSurfaceObject.object());
-    m_androidSurfaceObject = QJniObject();
-    m_eglSurface = eglCreateWindowSurface(m_eglDisplay, config, m_nativeWindow, NULL);
-    m_format = q_glFormatFromConfig(m_eglDisplay, config, window()->requestedFormat());
+    m_eglSurface = eglCreateWindowSurface(m_eglDisplay, config, m_nativeWindow, nullptr);
     if (Q_UNLIKELY(m_eglSurface == EGL_NO_SURFACE)) {
-        EGLint error = eglGetError();
-        eglTerminate(m_eglDisplay);
-        qFatal("EGL Error : Could not create the egl surface: error = 0x%x\n", error);
+        qWarning("EGL Error: could not create egl surface: 0x%x", eglGetError());
+        return EGL_NO_SURFACE;
     }
-
-    // we've created another Surface, the window should be repainted
-    sendExpose();
-
-    incrementSurfacesCount();
-
-    return true;
+    m_format = q_glFormatFromConfig(m_eglDisplay, config, window()->requestedFormat());
+    return m_eglSurface;
 }
 
 QSurfaceFormat QAndroidPlatformOpenGLWindow::format() const
 {
-    if (m_nativeWindow == 0)
+    if (!m_nativeWindow)
         return window()->requestedFormat();
-
     return m_format;
 }
 
-void QAndroidPlatformOpenGLWindow::clearSurface()
+void QAndroidPlatformOpenGLWindow::destroyWindowSurface()
 {
     if (m_eglSurface != EGL_NO_SURFACE) {
-        eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         eglDestroySurface(m_eglDisplay, m_eglSurface);
         m_eglSurface = EGL_NO_SURFACE;
     }
-
-    if (m_nativeWindow) {
-        ANativeWindow_release(m_nativeWindow);
-        m_nativeWindow = nullptr;
-    }
-
-    decrementSurfacesCount();
 }
 
 QT_END_NAMESPACE

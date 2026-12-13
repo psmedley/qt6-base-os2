@@ -1071,7 +1071,7 @@ bool QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ProcessEventsFl
         QWindowSystemInterfacePrivate::windowSystemEventQueue.clear();
         return false;
     }
-    if (QThread::currentThread() != QGuiApplication::instance()->thread()) {
+    if (!QThread::isMainThread()) {
         // Post a FlushEvents event which will trigger a call back to
         // deferredFlushWindowSystemEvents from the Gui thread.
         QMutexLocker locker(&QWindowSystemInterfacePrivate::flushEventMutex);
@@ -1085,7 +1085,7 @@ bool QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::ProcessEventsFl
 
 void QWindowSystemInterface::deferredFlushWindowSystemEvents(QEventLoop::ProcessEventsFlags flags)
 {
-    Q_ASSERT(QThread::currentThread() == QGuiApplication::instance()->thread());
+    Q_ASSERT(QThread::isMainThread());
 
     QMutexLocker locker(&QWindowSystemInterfacePrivate::flushEventMutex);
     sendWindowSystemEvents(flags);
@@ -1212,7 +1212,10 @@ Q_GUI_EXPORT void qt_handleWheelEvent(QWindow *window, const QPointF &local, con
                                       QPoint pixelDelta, QPoint angleDelta, Qt::KeyboardModifiers mods,
                                       Qt::ScrollPhase phase)
 {
-    QWindowSystemInterface::handleWheelEvent(window, local, global, pixelDelta, angleDelta, mods, phase);
+    QPointF nativeLocal = QHighDpi::toNativeLocalPosition(local, window);
+    QPointF nativeGlobal = QHighDpi::toNativeGlobalPosition(global, window);
+    QWindowSystemInterface::handleWheelEvent(window, nativeLocal, nativeGlobal, pixelDelta, angleDelta,
+                                             mods, phase);
 }
 
 namespace QTest

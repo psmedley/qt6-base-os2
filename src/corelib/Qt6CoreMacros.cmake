@@ -894,6 +894,15 @@ function(qt6_finalize_target target)
         message(FATAL_ERROR "No target '${target}' found in current scope.")
     endif()
 
+    if(NOT QT_CMAKE_EXPORT_NAMESPACE)
+        message(FATAL_ERROR
+            "Cannot finalize target '${target}': Qt was not found in this directory scope. "
+            "Calling find_package(Qt6) inside a function, or in a directory scope other than the "
+            "one that uses Qt, is not supported. Call find_package(Qt6) in every directory scope "
+            "that uses Qt's CMake API, or in the top-level CMakeLists.txt. See "
+            "https://doc.qt.io/qt-6/cmake-making-qt-available.html")
+    endif()
+
     get_target_property(is_finalized "${target}" _qt_is_finalized)
     if(is_finalized)
         message(AUTHOR_WARNING
@@ -1257,6 +1266,14 @@ function(_qt_internal_assign_to_internal_targets_folder target)
     endif()
 endfunction()
 
+function(_qt_internal_ensure_internal_custom_target target)
+    if(TARGET ${target})
+        return()
+    endif()
+    add_custom_target(${target} ${ARGN})
+    _qt_internal_assign_to_internal_targets_folder(${target})
+endfunction()
+
 # Returns the metatypes build dir where the Qt build system places module metatypes json files and
 # other supporting metatypes files like ${target}_json_file_list.txt.
 # The path is usually the target's BINARY_DIR + "/meta_types"
@@ -1517,7 +1534,11 @@ function(qt6_extract_metatypes target)
                 CMAKE_VERSION VERSION_GREATER_EQUAL "3.28") OR
                ((CMAKE_GENERATOR STREQUAL "Xcode" OR CMAKE_GENERATOR MATCHES "^Visual Studio ")
                 AND CMAKE_VERSION VERSION_GREATER_EQUAL "4.4"))
-                if(DEFINED QT_USE_CMAKE_DEPFILES)
+                # CMake 4.4.3+ may not create ${target}_autogen under Visual Studio, which the
+                # non-depfile path needs, so the option is ignored there.
+                if(DEFINED QT_USE_CMAKE_DEPFILES
+                    AND NOT (CMAKE_GENERATOR MATCHES "^Visual Studio "
+                        AND CMAKE_VERSION VERSION_GREATER_EQUAL "4.4"))
                     set(use_dep_files ${QT_USE_CMAKE_DEPFILES})
                 else()
                     set(use_dep_files TRUE)
@@ -2033,10 +2054,21 @@ function(_qt_internal_generate_win32_rc_file_and_manifest target)
 
     target_sources(${target} PRIVATE ${outputs})
     _qt_internal_set_source_file_generated(SOURCES ${outputs})
+
+    if(MSVC)
+        # CMake passes the manifest to the linker via /MANIFEST:EMBED,ID=1 /MANIFESTINPUT:<file>,
+        # so the linker merges its own trustInfo block into ours. lld-link up to 21.1.4 emits that
+        # block in the asm.v1 namespace and then namespace-prefixes the merged attributes
+        # (ms_asmv1:level), which Windows rejects. /MANIFESTUAC:NO suppresses the linker's block.
+        target_link_options(${target} PRIVATE "/MANIFESTUAC:NO")
+    endif()
 endfunction()
 
 function(__qt_get_relative_resource_path_for_file output_alias file)
     get_property(alias SOURCE ${file} PROPERTY QT_RESOURCE_ALIAS)
+    if (NOT alias)
+        get_property(alias SOURCE ${file} PROPERTY _qt_resource_alias_derived)
+    endif()
     if (NOT alias)
         set(alias "${file}")
         if(IS_ABSOLUTE "${file}")
@@ -2519,17 +2551,21 @@ function(_qt_internal_process_resource target resourceName)
         list(APPEND resource_files ${file_path})
     endforeach()
 
+    # The alias derived from BASE only applies to this call. Keep it apart from
+    # QT_RESOURCE_ALIAS, which holds the aliases set by the user, so that it does
+    # not leak into other resources that contain the same file.
     if(NOT "${rcc_BASE}" STREQUAL "")
         get_filename_component(abs_base "${rcc_BASE}" ABSOLUTE)
-        foreach(file_path IN LISTS resource_files)
-            get_source_file_property(alias "${file_path}" QT_RESOURCE_ALIAS)
-            if(alias STREQUAL "NOTFOUND")
-                get_filename_component(abs_file "${file_path}" ABSOLUTE)
-                file(RELATIVE_PATH rel_file "${abs_base}" "${abs_file}")
-                set_property(SOURCE "${file_path}" PROPERTY QT_RESOURCE_ALIAS "${rel_file}")
-            endif()
-        endforeach()
     endif()
+    foreach(file_path IN LISTS resource_files)
+        set(derived_alias "")
+        get_source_file_property(alias "${file_path}" QT_RESOURCE_ALIAS)
+        if(alias STREQUAL "NOTFOUND" AND NOT "${rcc_BASE}" STREQUAL "")
+            get_filename_component(abs_file "${file_path}" ABSOLUTE)
+            file(RELATIVE_PATH derived_alias "${abs_base}" "${abs_file}")
+        endif()
+        set_property(SOURCE "${file_path}" PROPERTY _qt_resource_alias_derived "${derived_alias}")
+    endforeach()
 
     if(ANDROID OR OHOS)
         if(COMMAND _qt_internal_collect_qml_root_paths)
@@ -2897,10 +2933,7 @@ function(qt6_add_plugin target)
     )
 
     if(target_type STREQUAL "MODULE_LIBRARY")
-        if(NOT TARGET qt_internal_plugins)
-            add_custom_target(qt_internal_plugins)
-            _qt_internal_assign_to_internal_targets_folder(qt_internal_plugins)
-        endif()
+        _qt_internal_ensure_internal_custom_target(qt_internal_plugins)
         add_dependencies(qt_internal_plugins ${target})
     endif()
 
@@ -3480,13 +3513,13 @@ function(_qt_internal_write_target_deploy_info out_file)
     set(content "set(__QT_DEPLOY_TARGETS \"${targets}\")\n")
     foreach(target IN LISTS targets)
         set(var_prefix "__QT_DEPLOY_TARGET_${target}")
-        string(APPEND content "set(${var_prefix}_FILE $<TARGET_FILE:${target}>)\n")
+        string(APPEND content "set(${var_prefix}_FILE \"$<TARGET_FILE:${target}>\")\n")
         get_target_property(target_type ${target} TYPE)
         string(APPEND content "set(${var_prefix}_TYPE ${target_type})\n")
         if(WIN32 AND CMAKE_VERSION GREATER_EQUAL "3.21"
             AND target_type IN_LIST dynamic_target_types)
             string(APPEND content
-                "set(${var_prefix}_RUNTIME_DLLS $<TARGET_RUNTIME_DLLS:${target}>)\n")
+                "set(${var_prefix}_RUNTIME_DLLS \"$<TARGET_RUNTIME_DLLS:${target}>\")\n")
         endif()
     endforeach()
     file(GENERATE OUTPUT "${out_file}" CONTENT "${content}")

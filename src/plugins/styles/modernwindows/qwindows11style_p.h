@@ -141,8 +141,16 @@ private:
     // ControlType::ControlAlt can be mapped to QPalette directly
     QColor controlTextColor(const QStyleOption *option, bool ignoreIsChecked = false) const;
     void drawLineEditFrame(QPainter *p, const QRectF &rect, const QStyleOption *o, bool isEditable = true) const;
+    void drawIndicatorArrow(QPainter *painter, const QRect &rect, PrimitiveElement arrowType,
+                            QPen pen) const;
+#if QT_CONFIG(toolbutton)
+    void drawIndicatorArrow(QPainter *painter, const QRect &rect,
+                            const QStyleOptionToolButton *option, const QWidget *widget) const;
+#endif
     inline QColor winUI3Color(enum WINUI3Color col) const;
     static inline QChar fluentIcon(Icon i) { return QChar(ushort(i)); }
+    template <typename C>
+    int widthFromChar(const QFont &widgetFont, Icon icon, C &cacheContainer) const;
 
 private:
     Q_DISABLE_COPY_MOVE(QWindows11Style)
@@ -153,6 +161,7 @@ private:
     int colorSchemeIndex = 0;
 
     mutable QVarLengthFlatMap<int, int, 8> m_fontPoint2ChevronDownMedWidth;
+    mutable QVarLengthFlatMap<int, int, 8> m_fontPoint2ChevronUpWidth;
 };
 
 class QWindows11StylePrivate : public QWindowsVistaStylePrivate {

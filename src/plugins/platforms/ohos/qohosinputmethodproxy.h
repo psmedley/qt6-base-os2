@@ -10,6 +10,8 @@
 #include <functional>
 #include <inputmethod/inputmethod_controller_capi.h>
 #include <memory>
+#include <optional>
+#include <qohosjsscopedataowner.h>
 #include <string>
 
 QT_BEGIN_NAMESPACE
@@ -23,7 +25,7 @@ public:
         virtual ~ClientCallbacks();
 
         virtual void onInsertText(std::string text) = 0;
-        virtual void onInsertPreviewText(std::string text) = 0;
+        virtual void onInsertPreviewText(std::string text, int start, int end) = 0;
         virtual void onFinishPreviewText() = 0;
         virtual void onDeleteForward(int length) = 0;
         virtual void onDeleteBackward(int length) = 0;
@@ -76,7 +78,7 @@ private:
 
     std::shared_ptr<ClientCallbacks> m_clientCallbacks;
     std::shared_ptr<QOhosMutexProtectedValue<TextAroundCursor>> m_textAroundCursor;
-    std::shared_ptr<JsScopeData> m_jsScopeData;
+    std::optional<QtOhos::JsScopeDataOwner<JsScopeData>> m_optJsScopeData;
 };
 
 QT_END_NAMESPACE

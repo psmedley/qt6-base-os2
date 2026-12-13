@@ -239,16 +239,18 @@ public:
     static unsigned int __stdcall start(void *) noexcept;
     void finish(bool lockAnyway = true) noexcept;
 
-    Qt::HANDLE handle;
-    bool terminationEnabled, terminatePending;
+    Qt::HANDLE handle = nullptr;
+    bool terminationEnabled = true;
+    bool terminatePending = false;
 #endif // Q_OS_WIN
 
 #ifdef Q_OS_OS2
     static void start(void *) noexcept;
     void finish(bool lockAnyway = true) noexcept;
 
-    TID tid;
-    bool terminationEnabled, terminatePending;
+    TID tid = 0;
+    bool terminationEnabled = true;
+    bool terminatePending = false;
 #endif // Q_OS_OS2
 
 #ifdef Q_OS_WASM

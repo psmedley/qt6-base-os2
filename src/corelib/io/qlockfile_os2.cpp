@@ -57,7 +57,7 @@
 
 QT_BEGIN_NAMESPACE
 
-QLockFile::LockError QLockFilePrivate::tryLock_sys()
+QLockFile::LockError QLockFilePrivate::tryLock_sys(const QLockFilePrivate::LockFileInfo &current)
 {
     const QByteArray lockFileName = QFile::encodeName(fileName);
 
@@ -80,7 +80,7 @@ QLockFile::LockError QLockFilePrivate::tryLock_sys()
     // We hold the lock, continue.
     fileHandle = fd;
 
-    QByteArray fileData = lockFileContents();
+    QByteArray fileData = current.asFileContents();
     QLockFile::LockError error = QLockFile::NoError;
     if (write(fd, fileData.constData(), fileData.size()) != fileData.size() || fsync(fd) != 0)
         error = QLockFile::UnknownError; // partition full

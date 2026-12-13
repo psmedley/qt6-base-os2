@@ -1,29 +1,31 @@
 // Copyright (C) 2025 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 #include <QtCore/qmimedata.h>
 #include <QtGui/private/qdnd_p.h>
 #include <QtGui/private/qguiapplication_p.h>
 #include <QtGui/private/qhighdpiscaling_p.h>
-#include <algorithm>
 #include <arkui/drag_and_drop.h>
 #include <arkui/native_node.h>
 #include <arkui/native_type.h>
 #include <arkui/ui_input_event.h>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <database/udmf/udmf.h>
-#include <deque>
 #include <functional>
 #include <future>
 #include <info/application_target_sdk_version.h>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <qarkui/qarkuiutils.h>
 #include <qarkui/qnativenodeapi.h>
+#include <qarkui/qohosdrageventcshim.h>
 #include <qohosjsutils.h>
 #include <qohosplatformdrag.h>
 #include <qohosudmf.h>
@@ -45,13 +47,15 @@ QT_BEGIN_NAMESPACE
 
 namespace {
 
-// The following DragResult constants are listed in the JS documentation,
-// but they are not included as ArkUI_DragResult enumerators (despite the
-// fact that they actually work according to the JS documentation):
-//  - DROP_ENABLED = 3
-//  - DROP_DISABLED = 4
-constexpr auto Q_DROP_ENABLED = static_cast<ArkUI_DragResult>(3);
-constexpr auto Q_DROP_DISABLED = static_cast<ArkUI_DragResult>(4);
+// The following DragResult values are listed in the ArkTS documentation and accepted by
+// OH_ArkUI_DragEvent_SetDragResult(), but they have no corresponding ArkUI_DragResult
+// enumerators and 4 currently lies outside the C++ value range [0, 3] of ArkUI_DragResult,
+// so both are passed as integers to qohosdrageventcshim.c.
+enum class DropStatus : std::underlying_type_t<::ArkUI_DragResult>
+{
+    Enabled = 3,
+    Disabled = 4,
+};
 
 struct DragEventInfo
 {
@@ -168,52 +172,6 @@ std::optional<Result> tryRunInQtThreadAndGetResult(
             : std::nullopt;
 }
 
-template<typename Context, typename Result>
-std::function<std::optional<Result>(std::function<Result(Context &)>)>
-makeBestEffortQtThreadFunctionsExecutor(
-    QtOhos::QThreadSafeRef<Context> contextRef,
-    QOhosSupplier<ch::nanoseconds> timeoutsSupplier)
-{
-    auto batchUpdater = makeQtOhosBatchingMTRequestsHandler<std::function<void(Context &)>>(
-        [contextRef](std::function<void()> task) {
-            contextRef.visitInQtThreadIfAlive([task = std::move(task)](Context &) {
-                task();
-            });
-        },
-        [contextRef](std::function<void(Context &)> &&request) {
-            request(*contextRef.data());
-        });
-
-    struct ExecutorContext {
-        decltype(batchUpdater) batchUpdater;
-        QOhosSupplier<ch::nanoseconds> timeoutsSupplier;
-    };
-
-    auto executorContext = QtOhos::moveToSharedPtr(
-        ExecutorContext{
-            .batchUpdater = std::move(batchUpdater),
-            .timeoutsSupplier = std::move(timeoutsSupplier),
-        });
-
-    return [executorContext](std::function<Result(Context &)> qtThreadProcessFunc) {
-        const auto maxResultWaitTime = executorContext->timeoutsSupplier();
-
-        auto promise = std::make_shared<std::promise<Result>>();
-        auto future = promise->get_future();
-
-        executorContext->batchUpdater(
-            [&](std::function<void(Context &)> &request) {
-                request = [qtThreadProcessFunc = std::move(qtThreadProcessFunc), promise](Context &context) {
-                    promise->set_value(qtThreadProcessFunc(context));
-                };
-            });
-
-        return future.wait_for(maxResultWaitTime) == std::future_status::ready
-            ? std::optional<Result>(future.get())
-            : std::nullopt;
-    };
-}
-
 QOhosPlatformDrag *getQOhosPlatformDrag()
 {
     return static_cast<QOhosPlatformDrag *>(QGuiApplicationPrivate::platformIntegration()->drag());
@@ -242,14 +200,14 @@ Qt::DropAction processDropInQWindow(
 }
 
 void processPendingDropRequestAsynchronously(
-    QtOhos::JsState &jsState, QtOhos::QThreadSafeRef<QWindow> qWindowRef, const DragEventInfo &dragEventInfo,
+    QOhosJsState &jsState, QtOhos::QThreadSafeRef<QWindow> qWindowRef, const DragEventInfo &dragEventInfo,
     QOhosSupplier<std::unique_ptr<QMimeData>> dropDataFactory, std::int32_t pendingDropRequestId)
 {
     qOhosPrintfDebug("%s: async processing of drop request with id=%d", Q_FUNC_INFO, pendingDropRequestId);
 
-    auto qtDropActionConsumer = moveToSharedPtr(
-        QtOhos::makeCallOnceConsumerWrapper<QtOhos::JsState &, Qt::DropAction>(
-            [pendingDropRequestId](QtOhos::JsState &, Qt::DropAction qtDropAction) {
+    auto qtDropActionConsumer = QtOhos::moveToSharedPtr(
+        QtOhos::makeCallOnceConsumerWrapper<QOhosJsState &, Qt::DropAction>(
+            [pendingDropRequestId](QOhosJsState &, Qt::DropAction qtDropAction) {
                 qOhosPrintfDebug(
                     "%s: got qtDropAction=%d for drop request with id=%d",
                     Q_FUNC_INFO, static_cast<int>(qtDropAction), pendingDropRequestId);
@@ -267,7 +225,7 @@ void processPendingDropRequestAsynchronously(
     constexpr auto notifyDragEndPendingTimeout = ch::milliseconds(1500);
     QtOhos::setJsTimeout(
         jsState,
-        [pendingDropRequestId, qtDropActionConsumer](const QtOhos::CallbackInfo &cbInfo) {
+        [pendingDropRequestId, qtDropActionConsumer](const QOhosCallbackInfo &cbInfo) {
             if ((*qtDropActionConsumer)(cbInfo.jsState(), Qt::IgnoreAction))
                 qOhosPrintfDebug("%s: used timeout action for drop request with id=%d", Q_FUNC_INFO, pendingDropRequestId);
         },
@@ -276,8 +234,8 @@ void processPendingDropRequestAsynchronously(
     qWindowRef.visitInQtThreadIfAlive(
         [dragEventInfo, dropDataFactory = std::move(dropDataFactory), qtDropActionConsumer](QWindow &qWindow) mutable {
             auto dropAction = processDropInQWindow(qWindow, dragEventInfo, std::move(dropDataFactory));
-            QtOhos::runInJsThreadAndWait(
-                [&](QtOhos::JsState &jsState) {
+            QOhosJsThreadGateway::runAndWait(
+                [&](QOhosJsState &jsState) {
                     (*qtDropActionConsumer)(jsState, dropAction);
                 },
                 Q_FUNC_INFO);
@@ -290,7 +248,7 @@ bool isAsyncDropHandlingAllowed()
 }
 
 bool tryStartAsyncProcessingOfDropEvent(
-    QtOhos::JsState &jsState, ::ArkUI_DragEvent *dragEvent, QtOhos::QThreadSafeRef<QWindow> qWindowRef,
+    QOhosJsState &jsState, ::ArkUI_DragEvent *dragEvent, QtOhos::QThreadSafeRef<QWindow> qWindowRef,
     const DragEventInfo &dragEventInfo, QOhosSupplier<std::unique_ptr<QMimeData>> dropDataFactory)
 {
     if (!isAsyncDropHandlingAllowed())
@@ -307,30 +265,6 @@ bool tryStartAsyncProcessingOfDropEvent(
     return true;
 }
 
-QOhosSupplier<ch::nanoseconds> makeDragMoveQtThreadWaitTimeoutsSupplier()
-{
-    return [recentWaitTimeouts = std::deque<ch::steady_clock::time_point>()]() mutable -> ch::nanoseconds {
-        constexpr auto waitTimeout = ch::milliseconds(50);
-        constexpr auto noWaitTimeout = ch::milliseconds(0);
-        constexpr auto maxWaitsPerSecond = 10;
-
-        const auto now = ch::steady_clock::now();
-
-        recentWaitTimeouts.erase(
-            recentWaitTimeouts.begin(),
-            std::lower_bound(
-                recentWaitTimeouts.begin(), recentWaitTimeouts.end(),
-                now - ch::seconds(1)));
-
-        if (recentWaitTimeouts.size() < maxWaitsPerSecond) {
-            recentWaitTimeouts.push_back(now);
-            return waitTimeout;
-        } else {
-            return noWaitTimeout;
-        }
-    };
-}
-
 QPoint getDragEventTouchDisplayPosition(::ArkUI_DragEvent *dragEvent)
 {
     return QPoint(
@@ -338,15 +272,115 @@ QPoint getDragEventTouchDisplayPosition(::ArkUI_DragEvent *dragEvent)
         ::OH_ArkUI_DragEvent_GetTouchPointYToDisplay(dragEvent));
 }
 
+class DragMoveResponder
+{
+public:
+    explicit DragMoveResponder(QtOhos::QThreadSafeRef<QWindow> qWindowRef);
+
+    std::optional<Qt::DropAction> respondToMove(
+        const DragEventInfo &dragEventInfo, QOhosSupplier<std::unique_ptr<QMimeData>> dropDataFactory);
+
+    void forgetLastDropAction();
+
+private:
+    struct DropActionState
+    {
+        std::mutex mutex;
+        std::condition_variable answerCondVar;
+        std::uint64_t answeredRequestId = 0;
+        std::optional<Qt::DropAction> optDropAction;
+    };
+
+    std::shared_ptr<DropActionState> m_sharedDropActionState;
+    QOhosConsumer<std::function<void(std::function<void(QWindow &)> &)>> m_pendingQueryUpdater;
+    std::uint64_t m_lastRequestId = 0;
+    std::optional<ch::steady_clock::time_point> m_optLastFailedWaitTime;
+};
+
+DragMoveResponder::DragMoveResponder(QtOhos::QThreadSafeRef<QWindow> qWindowRef)
+    : m_sharedDropActionState(std::make_shared<DropActionState>())
+    , m_pendingQueryUpdater(
+        makeQtOhosBatchingQtRequestsHandler<std::function<void(QWindow &)>>(
+            qWindowRef.toQObjectThreadSafeRef(),
+            [qWindowRef](std::function<void(QWindow &)> &&query) {
+                query(*qWindowRef.data());
+            }))
+{
+}
+
+std::optional<Qt::DropAction> DragMoveResponder::respondToMove(
+    const DragEventInfo &dragEventInfo, QOhosSupplier<std::unique_ptr<QMimeData>> dropDataFactory)
+{
+    // the timeout outlasts a usual round trip but not a frame, the cooldown keeps a miss rare
+    constexpr auto answerWaitTimeout = ch::milliseconds(5);
+    constexpr auto waitCooldownAfterTimeout = ch::milliseconds(200);
+
+    const auto requestId = ++m_lastRequestId;
+    auto queryFunc =
+        [dragEventInfo, dropDataFactory = std::move(dropDataFactory),
+         sharedDropActionState = m_sharedDropActionState, requestId](QWindow &qWindow) {
+            QDrag *currentDrag = QDragManager::self()->object();
+            QPlatformDragQtResponse qtResponse = QWindowSystemInterface::handleDrag(
+                &qWindow,
+                currentDrag != nullptr ? currentDrag->mimeData() : dropDataFactory().get(),
+                dragEventInfo.localDropPos,
+                currentDrag != nullptr ? currentDrag->supportedActions() : dragEventInfo.dropActions,
+                Qt::LeftButton, dragEventInfo.keyboardModifiers);
+            if (currentDrag != nullptr && qtResponse.isAccepted() && qtResponse.acceptedAction() != Qt::IgnoreAction)
+                getQOhosPlatformDrag()->updateDropAction(qtResponse.acceptedAction());
+
+            {
+                std::lock_guard<std::mutex> stateLock(sharedDropActionState->mutex);
+                if (requestId <= sharedDropActionState->answeredRequestId)
+                    return;
+
+                sharedDropActionState->answeredRequestId = requestId;
+                sharedDropActionState->optDropAction = qtResponse.acceptedAction();
+            }
+            sharedDropActionState->answerCondVar.notify_all();
+        };
+
+    m_pendingQueryUpdater(
+        [&](std::function<void(QWindow &)> &pendingQuery) {
+            pendingQuery = std::move(queryFunc);
+        });
+
+    const auto now = ch::steady_clock::now();
+    const bool waitingMakesSense =
+        !m_optLastFailedWaitTime || now - m_optLastFailedWaitTime.value() >= waitCooldownAfterTimeout;
+
+    {
+        std::unique_lock<std::mutex> stateLock(m_sharedDropActionState->mutex);
+        if (waitingMakesSense) {
+            const bool answered = m_sharedDropActionState->answerCondVar.wait_for(
+                stateLock, answerWaitTimeout,
+                [&]() {
+                    return m_sharedDropActionState->answeredRequestId >= requestId;
+                });
+            if (answered)
+                m_optLastFailedWaitTime.reset();
+            else
+                m_optLastFailedWaitTime = now;
+        }
+
+        return m_sharedDropActionState->optDropAction;
+    }
+}
+
+void DragMoveResponder::forgetLastDropAction()
+{
+    std::lock_guard<std::mutex> stateLock(m_sharedDropActionState->mutex);
+    m_sharedDropActionState->answeredRequestId = m_lastRequestId;
+    m_sharedDropActionState->optDropAction.reset();
+}
+
 }
 
 QOhosConsumer<::ArkUI_NodeEvent *> makeQOhosNativeDragEventsHandler(
     QtOhos::QThreadSafeRef<QWindow> qWindowRef)
 {
-    auto qtThreadMoveEventsProcessor = makeBestEffortQtThreadFunctionsExecutor<QWindow, Qt::DropAction>(
-        qWindowRef, makeDragMoveQtThreadWaitTimeoutsSupplier());
-    auto eventsHandler = [qWindowRef, qtThreadMoveEventsProcessor = std::move(qtThreadMoveEventsProcessor)](
-        QtOhos::JsState &jsState, ::ArkUI_NodeEvent *nodeEvent) {
+    auto eventsHandler = [qWindowRef, dragMoveResponder = DragMoveResponder(qWindowRef)](
+        QOhosJsState &jsState, ::ArkUI_NodeEvent *nodeEvent) mutable {
         auto eventType = QArkUi::callArkUi(Q_OHOS_NAMED_FUNC(OH_ArkUI_NodeEvent_GetEventType), nodeEvent);
         auto *dragEvent = QArkUi::callArkUiOrFailOnNullResult(Q_OHOS_NAMED_FUNC(::OH_ArkUI_NodeEvent_GetDragEvent), nodeEvent);
         auto node = QArkUi::callArkUiOrFailOnNullResult(Q_OHOS_NAMED_FUNC(OH_ArkUI_NodeEvent_GetNodeHandle), nodeEvent);
@@ -365,29 +399,20 @@ QOhosConsumer<::ArkUI_NodeEvent *> makeQOhosNativeDragEventsHandler(
 
         switch (eventType) {
         case ::NODE_ON_DRAG_ENTER:
+            dragMoveResponder.forgetLastDropAction();
+            Q_FALLTHROUGH();
         case ::NODE_ON_DRAG_MOVE:
             {
-                auto dropDataFactory = makeDummyQMimeDataFactoryFromUdmfDataTypes(
-                    getDragEventDataTypes(dragEvent));
-                auto qtDropAction = qtThreadMoveEventsProcessor(
-                    [dragEventInfo, dropDataFactory = std::move(dropDataFactory)](QWindow &qWindow) {
-                        QDrag *currentDrag = QDragManager::self()->object();
-                        QPlatformDragQtResponse qtResponse = QWindowSystemInterface::handleDrag(
-                            &qWindow,
-                            currentDrag != nullptr ? currentDrag->mimeData() : dropDataFactory().get(),
-                            dragEventInfo.localDropPos,
-                            currentDrag != nullptr ? currentDrag->supportedActions() : dragEventInfo.dropActions,
-                            Qt::LeftButton, dragEventInfo.keyboardModifiers);
-                        if (currentDrag != nullptr && qtResponse.isAccepted() && qtResponse.acceptedAction() != Qt::IgnoreAction)
-                            getQOhosPlatformDrag()->updateDropAction(qtResponse.acceptedAction());
-                        return qtResponse.acceptedAction();
-                    });
+                auto qtDropAction = dragMoveResponder.respondToMove(
+                    dragEventInfo,
+                    makeDummyQMimeDataFactoryFromUdmfDataTypes(getDragEventDataTypes(dragEvent)));
                 QArkUi::callArkUiOrFailOnErrorResult(
-                    Q_OHOS_NAMED_FUNC(::OH_ArkUI_DragEvent_SetDragResult),
+                    Q_OHOS_NAMED_FUNC(::qOhosSetArkUiDragEventDragResult),
                     dragEvent,
-                    qtDropAction.value_or(Qt::IgnoreAction) != Qt::IgnoreAction
-                        ? Q_DROP_ENABLED
-                        : Q_DROP_DISABLED);
+                    static_cast<std::uint32_t>(
+                        qtDropAction.value_or(Qt::IgnoreAction) != Qt::IgnoreAction
+                            ? DropStatus::Enabled
+                            : DropStatus::Disabled));
                 setDragEventSuggestedDropOperationIfAvailable(
                     dragEvent, qAndThen(qtDropAction, &tryMapQOhosArkUiDropOperationFromQt));
             }
@@ -437,9 +462,9 @@ QOhosConsumer<::ArkUI_NodeEvent *> makeQOhosNativeDragEventsHandler(
         }
     };
 
-    return [eventsHandler = std::move(eventsHandler)](::ArkUI_NodeEvent *nodeEvent) {
-        QtOhos::runInJsThreadAndWait(
-            [&](QtOhos::JsState &jsState) {
+    return [eventsHandler = std::move(eventsHandler)](::ArkUI_NodeEvent *nodeEvent) mutable {
+        QOhosJsThreadGateway::runAndWait(
+            [&](QOhosJsState &jsState) {
                 eventsHandler(jsState, nodeEvent);
             },
             Q_FUNC_INFO);

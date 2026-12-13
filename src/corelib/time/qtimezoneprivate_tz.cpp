@@ -233,34 +233,38 @@ static QTzHeader parseTzHeader(QDataStream &ds, bool *ok)
     return hdr;
 }
 
-static QList<QTzTransition> parseTzTransitions(QDataStream &ds, int tzh_timecnt, bool longTran)
+static std::optional<QList<QTzTransition>>
+parseTzTransitions(QDataStream &ds, int tzh_timecnt, int tzh_typecnt, bool longTran)
 {
     QList<QTzTransition> transitions(tzh_timecnt);
 
     if (longTran) {
         // Parse tzh_timecnt x 8-byte transition times
-        for (int i = 0; i < tzh_timecnt && ds.status() == QDataStream::Ok; ++i) {
+        for (int i = 0; i < tzh_timecnt; ++i) {
             ds >> transitions[i].tz_time;
             if (ds.status() != QDataStream::Ok)
-                transitions.resize(i);
+                return {};
         }
     } else {
         // Parse tzh_timecnt x 4-byte transition times
         qint32 val;
-        for (int i = 0; i < tzh_timecnt && ds.status() == QDataStream::Ok; ++i) {
+        for (int i = 0; i < tzh_timecnt; ++i) {
             ds >> val;
             transitions[i].tz_time = val;
             if (ds.status() != QDataStream::Ok)
-                transitions.resize(i);
+                return {};
         }
     }
 
     // Parse tzh_timecnt x 1-byte transition type index
-    for (int i = 0; i < tzh_timecnt && ds.status() == QDataStream::Ok; ++i) {
+    for (int i = 0; i < tzh_timecnt; ++i) {
         quint8 typeind;
         ds >> typeind;
-        if (ds.status() == QDataStream::Ok)
-            transitions[i].tz_typeind = typeind;
+        if (ds.status() != QDataStream::Ok)
+            return {};
+        if (typeind >= tzh_typecnt)
+            return {}; // Malformed: transition names an undefined type.
+        transitions[i].tz_typeind = typeind;
     }
 
     return transitions;
@@ -308,11 +312,12 @@ static QMap<int, QByteArray> parseTzAbbreviations(QDataStream &ds, int tzh_charc
     }
     // Then extract all the substrings pointed to by types
     for (const QTzType &type : types) {
-        QByteArray abbrev;
-        for (int i = type.tz_abbrind; input.at(i) != '\0'; ++i)
-            abbrev.append(input.at(i));
+        const qsizetype end = type.tz_abbrind < input.size()
+                ? input.indexOf('\0', type.tz_abbrind) : -1;
+        if (end < 0)
+            return QMap<int, QByteArray>();
         // Have reached end of an abbreviation, so add to map
-        map[type.tz_abbrind] = abbrev;
+        map[type.tz_abbrind] = input.sliced(type.tz_abbrind, end - type.tz_abbrind);
     }
     return map;
 }
@@ -506,9 +511,13 @@ static int parsePosixOffset(const char *begin, const char *end)
         ++begin;
     }
 
+    // POSIX says hour is at most 24, minutes and seconds (when present) at most 59.
+    // We here enforce the stronger condition that the offset is at most 24 hours.
+    // (This is weaker than QTZ's M(ax|in)UtcOffsetSecs but asserted by QDT.)
     int value = parsePosixTime(begin, end);
-    if (value == INT_MIN)
-        return value;
+    using namespace QtPrivate::DateTimeConstants;
+    if (value < -SECS_PER_DAY || value > SECS_PER_DAY)
+        return INT_MIN;
     return negate ? -value : value;
 }
 
@@ -516,6 +525,12 @@ static inline bool asciiIsLetter(char ch)
 {
     ch |= 0x20; // lowercases if it is a letter, otherwise just corrupts ch
     return ch >= 'a' && ch <= 'z';
+}
+
+// The characters POSIX allows in a <>-quoted zone name:
+static inline bool asciiIsQuotedNameChar(char ch)
+{
+    return asciiIsLetter(ch) || (ch >= '0' && ch <= '9') || ch == '+' || ch == '-';
 }
 
 namespace {
@@ -559,9 +574,12 @@ PosixZone PosixZone::parse(const char *&pos, const char *end)
     if (*pos == '<') {
         ++nameBegin;    // skip the '<'
         nameEnd = nameBegin;
-        while (nameEnd < end && *nameEnd != '>') {
-            // POSIX says only alphanumeric, but we allow anything
+        while (nameEnd < end && asciiIsQuotedNameChar(*nameEnd))
             ++nameEnd;
+        if (nameEnd == end || *nameEnd != '>') {
+            // Unterminated '<':
+            pos = end;
+            return {};
         }
         pos = nameEnd + 1;      // skip the '>'
     } else {
@@ -576,6 +594,7 @@ PosixZone PosixZone::parse(const char *&pos, const char *end)
     // zone offset, form [+-]hh:mm:ss
     const char *zoneBegin = pos;
     const char *zoneEnd = pos;
+    // Sign is optional (implicitly +):
     if (zoneEnd < end && (zoneEnd[0] == '+' || zoneEnd[0] == '-'))
         ++zoneEnd;
     while (zoneEnd < end) {
@@ -844,9 +863,13 @@ QTzTimeZoneCacheEntry QTzTimeZoneCache::findEntry(const QByteArray &ianaId)
     QTzHeader hdr = parseTzHeader(ds, &ok);
     if (!ok || ds.status() != QDataStream::Ok)
         return ret;
-    QList<QTzTransition> tranList = parseTzTransitions(ds, hdr.tzh_timecnt, false);
-    if (ds.status() != QDataStream::Ok)
+
+    auto trans = parseTzTransitions(ds, hdr.tzh_timecnt, hdr.tzh_typecnt, false);
+    if (!trans)
         return ret;
+    Q_ASSERT(ds.status() == QDataStream::Ok);
+    QList<QTzTransition> tranList = std::move(*trans);
+
     QList<QTzType> typeList = parseTzTypes(ds, hdr.tzh_typecnt);
     if (ds.status() != QDataStream::Ok)
         return ret;
@@ -866,9 +889,13 @@ QTzTimeZoneCacheEntry QTzTimeZoneCache::findEntry(const QByteArray &ianaId)
         QTzHeader hdr2 = parseTzHeader(ds, &ok);
         if (!ok || ds.status() != QDataStream::Ok)
             return ret;
-        tranList = parseTzTransitions(ds, hdr2.tzh_timecnt, true);
-        if (ds.status() != QDataStream::Ok)
+
+        trans = parseTzTransitions(ds, hdr2.tzh_timecnt, hdr2.tzh_typecnt, true);
+        if (!trans)
             return ret;
+        Q_ASSERT(ds.status() == QDataStream::Ok);
+        tranList = std::move(*trans);
+
         typeList = parseTzTypes(ds, hdr2.tzh_typecnt);
         if (ds.status() != QDataStream::Ok)
             return ret;
@@ -990,7 +1017,11 @@ QTzTimeZoneCacheEntry QTzTimeZoneCache::findEntry(const QByteArray &ianaId)
             tran.ruleIndex = ruleIndex;
         }
 
-        tran.atMSecsSinceEpoch = tz_tran.tz_time * 1000;
+        if (qMulOverflow<1000>(tz_tran.tz_time, &tran.atMSecsSinceEpoch)) {
+            ret.m_tranTimes.clear();
+            ret.m_posixRule.clear();
+            break;
+        }
         ret.m_tranTimes.append(tran);
     }
 

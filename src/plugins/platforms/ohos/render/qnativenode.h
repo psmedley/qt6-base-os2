@@ -21,8 +21,8 @@
 #include <optional>
 #include <qarkui/qqtembeddedwindownode.h>
 #include <qohosforeignwindow.h>
+#include <qohosjsscopedataowner.h>
 #include <qohosplatformwindow.h>
-#include <qohosplugincore.h>
 #include <render/qohossurface.h>
 #include <render/qxcomponent.h>
 #include <vector>
@@ -65,6 +65,7 @@ public:
     void startDrag(
         const std::vector<QImage> &images, const QPointF &hotspot,
         const QMimeData &mimeData, QOhosConsumer<Qt::DropAction> dropActionConsumer);
+    void enableDropDisallowedBadge();
     void setNodeAreaChangeHandler(QOhosConsumer<QArkUi::QQtEmbeddedWindowNode::NodeAreaInfo> areaChangeEventConsumer);
     void setNodeFocusChangeHandler(QOhosConsumer<bool> focusedChangedConsumer);
     void setNodeVisibilityChangeHandler(QOhosConsumer<bool> visibilityChangedConsumer);
@@ -93,7 +94,7 @@ private:
         ::OHNativeWindow *nativeWindow,
         const std::optional<QSize> &optSurfaceSize);
 
-    std::shared_ptr<JsStateData> m_jsStateData;
+    QtOhos::JsScopeDataOwner<JsStateData> m_jsStateData;
     std::unique_ptr<QOhosSurface> m_optSurface;
     QRectF m_nodeGeometry;
     std::optional<QXComponentNode> m_nodeXComponentParent;

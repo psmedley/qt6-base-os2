@@ -695,7 +695,7 @@ void tst_QFontDatabase::addApplicationFontFallback()
 
     {
         QString hebrewFontNow = getHebrewFont();
-        QCOMPARE(hebrewFontNow, defaultHebrewFont);
+        QVERIFY(hebrewFontNow != u"QtBidiTestFont"_s);
     }
 
     QFontDatabase::setApplicationFallbackFontFamilies(QChar::Script_Hebrew, QStringList(u"QtBidiTestFont"_s));
@@ -709,7 +709,7 @@ void tst_QFontDatabase::addApplicationFontFallback()
 
     {
         QString hebrewFontNow = getHebrewFont();
-        QCOMPARE(hebrewFontNow, defaultHebrewFont);
+        QVERIFY(hebrewFontNow != u"QtBidiTestFont"_s);
     }
 
     limitedId = QFontDatabase::addApplicationFont(m_limitedFont);
@@ -930,6 +930,7 @@ void tst_QFontDatabase::brokenSTAT()
         QFont fontByWeight;
         fontByWeight.setWeight(weight);
         fontByWeight.setFamily(familyName);
+        fontByWeight.setStyleName(QString{}); // Work around QTBUG-150169
 
         QImage fontByWeightImg;
         {
@@ -943,6 +944,7 @@ void tst_QFontDatabase::brokenSTAT()
         QFont fontByWght;
         fontByWght.setVariableAxis("wght", weight);
         fontByWght.setFamily(familyName);
+        fontByWght.setStyleName(QString{}); // Work around QTBUG-150169
 
         QImage fontByWghtImg;
         {

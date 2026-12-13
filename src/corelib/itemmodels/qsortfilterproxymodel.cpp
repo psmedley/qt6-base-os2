@@ -1533,13 +1533,25 @@ void QSortFilterProxyModelPrivate::_q_sourceDataChanged(const QModelIndex &sourc
 
         Mapping *m = it.value();
 
+        const int source_row_count = m->proxy_rows.size();
+        const int source_column_count = m->proxy_columns.size();
+        const bool top_left_past_end = source_top_left.row() >= source_row_count
+                || source_top_left.column() >= source_column_count;
+        if (top_left_past_end || source_bottom_right.row() >= source_row_count
+            || source_bottom_right.column() >= source_column_count) {
+            qWarning("QSortFilterProxyModel: invalid range in dataChanged() reported by source model");
+            if (top_left_past_end)
+                continue;
+        }
+        const int source_last_row = qMin(source_bottom_right.row(), source_row_count - 1);
+        const int source_last_column = qMin(source_bottom_right.column(), source_column_count - 1);
+
         // Figure out how the source changes affect us
         QList<int> source_rows_remove;
         QList<int> source_rows_insert;
         QList<int> source_rows_change;
         QList<int> source_rows_resort;
-        int end = qMin(source_bottom_right.row(), m->proxy_rows.size() - 1);
-        for (int source_row = source_top_left.row(); source_row <= end; ++source_row) {
+        for (int source_row = source_top_left.row(); source_row <= source_last_row; ++source_row) {
             if (dynamic_sortfilter && !change_in_unmapped_parent) {
                 if (m->proxy_rows.at(source_row) != -1) {
                     if (relevantForFiltering
@@ -1611,13 +1623,13 @@ void QSortFilterProxyModelPrivate::_q_sourceDataChanged(const QModelIndex &sourc
             if (proxy_end_row >= 0) {
                 // the row was accepted, but some columns might still be filtered out
                 int source_left_column = source_top_left.column();
-                while (source_left_column < source_bottom_right.column()
+                while (source_left_column < source_last_column
                        && m->proxy_columns.at(source_left_column) == -1)
                     ++source_left_column;
                 if (m->proxy_columns.at(source_left_column) != -1) {
                     const QModelIndex proxy_top_left = create_index(
                         proxy_start_row, m->proxy_columns.at(source_left_column), it);
-                    int source_right_column = source_bottom_right.column();
+                    int source_right_column = source_last_column;
                     while (source_right_column > source_top_left.column()
                            && m->proxy_columns.at(source_right_column) == -1)
                         --source_right_column;
@@ -1641,17 +1653,23 @@ void QSortFilterProxyModelPrivate::_q_sourceDataChanged(const QModelIndex &sourc
 void QSortFilterProxyModelPrivate::_q_sourceHeaderDataChanged(Qt::Orientation orientation,
                                                            int start, int end)
 {
-    Q_ASSERT(start <= end);
-
     Q_Q(QSortFilterProxyModel);
     Mapping *m = create_mapping(QModelIndex()).value();
 
     const QList<int> &source_to_proxy = (orientation == Qt::Vertical) ? m->proxy_rows : m->proxy_columns;
 
+    const bool start_out_of_range = start < 0 || start > end || start >= source_to_proxy.size();
+    if (start_out_of_range || end >= source_to_proxy.size()) {
+        qWarning("QSortFilterProxyModel: invalid range in headerDataChanged() reported by source model");
+        Q_ASSERT(!"QSortFilterProxyModel: invalid range in headerDataChanged() reported by source model");
+        if (start_out_of_range)
+            return;
+        end = source_to_proxy.size() - 1;
+    }
+
     QList<int> proxy_positions;
     proxy_positions.reserve(end - start + 1);
     {
-        Q_ASSERT(source_to_proxy.size() > end);
         QList<int>::const_iterator it = source_to_proxy.constBegin() + start;
         const QList<int>::const_iterator endIt = source_to_proxy.constBegin() + end + 1;
         for ( ; it != endIt; ++it) {
@@ -1814,6 +1832,11 @@ void QSortFilterProxyModelPrivate::_q_sourceRowsAboutToBeRemoved(
     const QModelIndex &source_parent, int start, int end)
 {
     itemsBeingRemoved = QRowsRemoval(source_parent, start, end);
+    //Force the creation of a mapping now, even if it's empty.
+    //Otherwise the removal isn't signaled when the mapping was cleared,
+    //e.g. by invalidate() in a chain of proxy models (QTBUG-135605).
+    if (can_create_mapping(source_parent))
+        create_mapping(source_parent);
     source_items_about_to_be_removed(source_parent, start, end,
                                      Direction::Rows);
 }
@@ -1906,6 +1929,11 @@ void QSortFilterProxyModelPrivate::_q_sourceColumnsInserted(
 void QSortFilterProxyModelPrivate::_q_sourceColumnsAboutToBeRemoved(
     const QModelIndex &source_parent, int start, int end)
 {
+    //Force the creation of a mapping now, even if it's empty.
+    //Otherwise the removal isn't signaled when the mapping was cleared,
+    //e.g. by invalidate() in a chain of proxy models (QTBUG-135605).
+    if (can_create_mapping(source_parent))
+        create_mapping(source_parent);
     source_items_about_to_be_removed(source_parent, start, end,
                                      Direction::Columns);
 }
@@ -2913,6 +2941,10 @@ QBindable<bool> QSortFilterProxyModel::bindableIsSortLocaleAware()
 
     This method will reset the regular expression options
     but respect case sensitivity.
+
+    For the risks of using a \a pattern from an untrusted source, see
+    \l{sec-con-QRegularExpression}{Security Considerations} in the
+    QRegularExpression documentation.
 
     \note Calling this method updates the regular expression, thereby breaking
     the binding for \l filterRegularExpression. However it has no effect on the

@@ -77,32 +77,32 @@ public:
     {
         QByteArray mime("application/vnd.oasis.opendocument.text");
         zip.setCompressionPolicy(QZipWriter::NeverCompress);
-        zip.addFile(QString::fromLatin1("mimetype"), mime); // for mime-magick
+        zip.addFile(u"mimetype"_s, mime); // for mime-magick
         zip.setCompressionPolicy(QZipWriter::AutoCompress);
         contentStream = &content;
         content.open(QIODevice::WriteOnly);
         manifest.open(QIODevice::WriteOnly);
 
-        manifestNS = QString::fromLatin1("urn:oasis:names:tc:opendocument:xmlns:manifest:1.0");
+        manifestNS = u"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"_s;
         // prettyfy
         manifestWriter.setAutoFormatting(true);
         manifestWriter.setAutoFormattingIndent(1);
 
-        manifestWriter.writeNamespace(manifestNS, QString::fromLatin1("manifest"));
+        manifestWriter.writeNamespace(manifestNS, u"manifest");
         manifestWriter.writeStartDocument();
-        manifestWriter.writeStartElement(manifestNS, QString::fromLatin1("manifest"));
-        manifestWriter.writeAttribute(manifestNS, QString::fromLatin1("version"), QString::fromLatin1("1.2"));
-        addFile(QString::fromLatin1("/"), QString::fromLatin1("application/vnd.oasis.opendocument.text"));
-        addFile(QString::fromLatin1("content.xml"), QString::fromLatin1("text/xml"));
+        manifestWriter.writeStartElement(manifestNS, u"manifest");
+        manifestWriter.writeAttribute(manifestNS, u"version", u"1.2");
+        addFile(u"/"_s, u"application/vnd.oasis.opendocument.text"_s);
+        addFile(u"content.xml"_s, u"text/xml"_s);
     }
 
     ~QZipStreamStrategy()
     {
         manifestWriter.writeEndDocument();
         manifest.close();
-        zip.addFile(QString::fromLatin1("META-INF/manifest.xml"), &manifest);
+        zip.addFile(u"META-INF/manifest.xml"_s, &manifest);
         content.close();
-        zip.addFile(QString::fromLatin1("content.xml"), &content);
+        zip.addFile(u"content.xml"_s, &content);
         zip.close();
     }
 
@@ -115,9 +115,9 @@ public:
 private:
     void addFile(const QString &fileName, const QString &mimeType)
     {
-        manifestWriter.writeEmptyElement(manifestNS, QString::fromLatin1("file-entry"));
-        manifestWriter.writeAttribute(manifestNS, QString::fromLatin1("media-type"), mimeType);
-        manifestWriter.writeAttribute(manifestNS, QString::fromLatin1("full-path"), fileName);
+        manifestWriter.writeEmptyElement(manifestNS, u"file-entry");
+        manifestWriter.writeAttribute(manifestNS, u"media-type", mimeType);
+        manifestWriter.writeAttribute(manifestNS, u"full-path", fileName);
     }
 
     QBuffer content;
@@ -185,24 +185,24 @@ void QTextOdfWriter::writeFrame(QXmlStreamWriter &writer, const QTextFrame *fram
     const QTextTable *table = qobject_cast<const QTextTable*> (frame);
 
     if (table) { // Start a table.
-        writer.writeStartElement(tableNS, QString::fromLatin1("table"));
-        writer.writeAttribute(tableNS, QString::fromLatin1("style-name"),
+        writer.writeStartElement(tableNS, u"table");
+        writer.writeAttribute(tableNS, u"style-name",
                               QString::fromLatin1("Table%1").arg(table->formatIndex()));
         // check if column widths are set, if so add TableNS line above for all columns and link to style
         if (m_tableFormatsWithColWidthConstraints.contains(table->formatIndex())) {
             for (int colit = 0; colit < table->columns(); ++colit) {
-                writer.writeStartElement(tableNS, QString::fromLatin1("table-column"));
-                writer.writeAttribute(tableNS, QString::fromLatin1("style-name"),
+                writer.writeStartElement(tableNS, u"table-column");
+                writer.writeAttribute(tableNS, u"style-name",
                                       QString::fromLatin1("Table%1.%2").arg(table->formatIndex()).arg(colit));
                 writer.writeEndElement();
             }
         } else {
-            writer.writeEmptyElement(tableNS, QString::fromLatin1("table-column"));
-            writer.writeAttribute(tableNS, QString::fromLatin1("number-columns-repeated"),
+            writer.writeEmptyElement(tableNS, u"table-column");
+            writer.writeAttribute(tableNS, u"number-columns-repeated",
                                   QString::number(table->columns()));
         }
     } else if (frame->document() && frame->document()->rootFrame() != frame) { // start a section
-        writer.writeStartElement(textNS, QString::fromLatin1("section"));
+        writer.writeStartElement(textNS, u"section");
     }
 
     QTextFrame::iterator iterator = frame->begin();
@@ -220,15 +220,19 @@ void QTextOdfWriter::writeFrame(QXmlStreamWriter &writer, const QTextFrame *fram
                     if (tableRow >= 0)
                         writer.writeEndElement(); // close table row
                     tableRow = cell.row();
-                    writer.writeStartElement(tableNS, QString::fromLatin1("table-row"));
+                    writer.writeStartElement(tableNS, u"table-row");
                 }
-                writer.writeStartElement(tableNS, QString::fromLatin1("table-cell"));
-                if (cell.columnSpan() > 1)
-                    writer.writeAttribute(tableNS, QString::fromLatin1("number-columns-spanned"), QString::number(cell.columnSpan()));
-                if (cell.rowSpan() > 1)
-                    writer.writeAttribute(tableNS, QString::fromLatin1("number-rows-spanned"), QString::number(cell.rowSpan()));
+                writer.writeStartElement(tableNS, u"table-cell");
+                if (cell.columnSpan() > 1) {
+                    writer.writeAttribute(tableNS, u"number-columns-spanned",
+                                          QString::number(cell.columnSpan()));
+                }
+                if (cell.rowSpan() > 1) {
+                    writer.writeAttribute(tableNS, u"number-rows-spanned",
+                                          QString::number(cell.rowSpan()));
+                }
                 if (cell.format().isTableCellFormat()) {
-                    writer.writeAttribute(tableNS, "style-name"_L1,
+                    writer.writeAttribute(tableNS, u"style-name",
                                           QString::fromLatin1("T%1").arg(cell.tableCellFormatIndex()));
                 }
             }
@@ -260,19 +264,20 @@ void QTextOdfWriter::writeBlock(QXmlStreamWriter &writer, const QTextBlock &bloc
             }
             while (m_listStack.size() < listLevel) {
                 if (m_listStack.size())
-                    writer.writeStartElement(textNS, QString::fromLatin1("list-item"));
-                writer.writeStartElement(textNS, QString::fromLatin1("list"));
+                    writer.writeStartElement(textNS, u"list-item");
+                writer.writeStartElement(textNS, u"list");
                 if (m_listStack.size() == listLevel - 1) {
                     m_listStack.push(block.textList());
-                    writer.writeAttribute(textNS, QString::fromLatin1("style-name"), QString::fromLatin1("L%1")
-                            .arg(block.textList()->formatIndex()));
+                    writer.writeAttribute(
+                            textNS, u"style-name",
+                            QString::fromLatin1("L%1").arg(block.textList()->formatIndex()));
                 }
                 else {
                     m_listStack.push(nullptr);
                 }
             }
         }
-        writer.writeStartElement(textNS, QString::fromLatin1("list-item"));
+        writer.writeStartElement(textNS, u"list-item");
     }
     else {
         while (! m_listStack.isEmpty()) {
@@ -284,25 +289,25 @@ void QTextOdfWriter::writeBlock(QXmlStreamWriter &writer, const QTextBlock &bloc
     }
 
     if (block.length() == 1) { // only a linefeed
-        writer.writeEmptyElement(textNS, QString::fromLatin1("p"));
-        writer.writeAttribute(textNS, QString::fromLatin1("style-name"), QString::fromLatin1("p%1")
-            .arg(block.blockFormatIndex()));
+        writer.writeEmptyElement(textNS, u"p");
+        writer.writeAttribute(textNS, u"style-name",
+                              QString::fromLatin1("p%1").arg(block.blockFormatIndex()));
         if (block.textList())
             writer.writeEndElement(); // numbered-paragraph
         return;
     }
-    writer.writeStartElement(textNS, QString::fromLatin1("p"));
-    writer.writeAttribute(textNS, QString::fromLatin1("style-name"), QString::fromLatin1("p%1")
-        .arg(block.blockFormatIndex()));
+    writer.writeStartElement(textNS, u"p");
+    writer.writeAttribute(textNS, u"style-name",
+                          QString::fromLatin1("p%1").arg(block.blockFormatIndex()));
     for (QTextBlock::Iterator frag = block.begin(); !frag.atEnd(); ++frag) {
         bool isHyperlink = frag.fragment().charFormat().hasProperty(QTextFormat::AnchorHref);
         if (isHyperlink) {
             QString value = frag.fragment().charFormat().property(QTextFormat::AnchorHref).toString();
-            writer.writeStartElement(textNS, QString::fromLatin1("a"));
-            writer.writeAttribute(xlinkNS, QString::fromLatin1("href"), value);
+            writer.writeStartElement(textNS, u"a");
+            writer.writeAttribute(xlinkNS, u"href", value);
         }
         writer.writeCharacters(QString()); // Trick to make sure that the span gets no linefeed in front of it.
-        writer.writeStartElement(textNS, QString::fromLatin1("span"));
+        writer.writeStartElement(textNS, u"span");
 
         QString fragmentText = frag.fragment().text();
         if (fragmentText.size() == 1 && fragmentText[0] == u'\xFFFC') { // its an inline character.
@@ -311,8 +316,8 @@ void QTextOdfWriter::writeBlock(QXmlStreamWriter &writer, const QTextBlock &bloc
             continue;
         }
 
-        writer.writeAttribute(textNS, QString::fromLatin1("style-name"), QString::fromLatin1("c%1")
-            .arg(frag.fragment().charFormatIndex()));
+        writer.writeAttribute(textNS, u"style-name",
+                              QString::fromLatin1("c%1").arg(frag.fragment().charFormatIndex()));
         bool escapeNextSpace = true;
         int precedingSpaces = 0;
         int exportedIndex = 0;
@@ -325,10 +330,10 @@ void QTextOdfWriter::writeBlock(QXmlStreamWriter &writer, const QTextBlock &bloc
                 const bool startParag = exportedIndex == 0 && i == precedingSpaces;
                 if (!startParag)
                     writer.writeCharacters(fragmentText.mid(exportedIndex, i - precedingSpaces + 1 - exportedIndex));
-                writer.writeEmptyElement(textNS, QString::fromLatin1("s"));
+                writer.writeEmptyElement(textNS, u"s");
                 const int count = precedingSpaces - (startParag?0:1);
                 if (count > 1)
-                    writer.writeAttribute(textNS, QString::fromLatin1("c"), QString::number(count));
+                    writer.writeAttribute(textNS, u"c", QString::number(count));
                 precedingSpaces = 0;
                 exportedIndex = i;
             }
@@ -339,14 +344,14 @@ void QTextOdfWriter::writeBlock(QXmlStreamWriter &writer, const QTextBlock &bloc
                     writer.writeCharacters(fragmentText.mid(exportedIndex, i - exportedIndex));
                     // adding tab before line-break, so last line in justified paragraph
                     // will not stretch to the end
-                    writer.writeEmptyElement(textNS, QString::fromLatin1("tab"));
-                    writer.writeEmptyElement(textNS, QString::fromLatin1("line-break"));
+                    writer.writeEmptyElement(textNS, u"tab");
+                    writer.writeEmptyElement(textNS, u"line-break");
                     exportedIndex = i+1;
                     continue;
                 } else if (character.unicode() == '\t') { // Tab
                     //if (exportedIndex < i)
                         writer.writeCharacters(fragmentText.mid(exportedIndex, i - exportedIndex));
-                    writer.writeEmptyElement(textNS, QString::fromLatin1("tab"));
+                    writer.writeEmptyElement(textNS, u"tab");
                     exportedIndex = i+1;
                     precedingSpaces = 0;
                 } else if (isSpace) {
@@ -375,11 +380,11 @@ static bool probeImageData(QIODevice *device, QImage *image, QString *mimeType, 
     QImageReader reader(device);
     const QByteArray format = reader.format().toLower();
     if (format == "png") {
-        *mimeType = QStringLiteral("image/png");
+        *mimeType = u"image/png"_s;
     } else if (format == "jpg") {
-        *mimeType = QStringLiteral("image/jpg");
+        *mimeType = u"image/jpg"_s;
     } else if (format == "svg") {
-        *mimeType = QStringLiteral("image/svg+xml");
+        *mimeType = u"image/svg+xml"_s;
     } else {
         *image = reader.read();
         return false;
@@ -395,13 +400,13 @@ static bool probeImageData(QIODevice *device, QImage *image, QString *mimeType, 
 
 void QTextOdfWriter::writeInlineCharacter(QXmlStreamWriter &writer, const QTextFragment &fragment) const
 {
-    writer.writeStartElement(drawNS, QString::fromLatin1("frame"));
+    writer.writeStartElement(drawNS, u"frame");
     if (m_strategy == nullptr) {
         // don't do anything.
     }
     else if (fragment.charFormat().isImageFormat()) {
         QTextImageFormat imageFormat = fragment.charFormat().toImageFormat();
-        writer.writeAttribute(drawNS, QString::fromLatin1("name"), imageFormat.name());
+        writer.writeAttribute(drawNS, u"name", imageFormat.name());
 
         QByteArray data;
         QString mimeType;
@@ -440,7 +445,7 @@ void QTextOdfWriter::writeInlineCharacter(QXmlStreamWriter &writer, const QTextF
                 imageWriter.write(image);
 
                 data = imageBytes.data();
-                mimeType = QStringLiteral("image/png");
+                mimeType = u"image/png"_s;
             } else {
                 // Write images without alpha channel as jpg with quality set by QTextImageFormat
                 QImageWriter imageWriter(&imageBytes, "jpg");
@@ -448,7 +453,7 @@ void QTextOdfWriter::writeInlineCharacter(QXmlStreamWriter &writer, const QTextF
                 imageWriter.write(image);
 
                 data = imageBytes.data();
-                mimeType = QStringLiteral("image/jpg");
+                mimeType = u"image/jpg"_s;
             }
 
             width = image.width();
@@ -467,11 +472,11 @@ void QTextOdfWriter::writeInlineCharacter(QXmlStreamWriter &writer, const QTextF
 
             m_strategy->addFile(filename, mimeType, data);
 
-            writer.writeAttribute(svgNS, QString::fromLatin1("width"), pixelToPoint(width));
-            writer.writeAttribute(svgNS, QString::fromLatin1("height"), pixelToPoint(height));
-            writer.writeAttribute(textNS, QStringLiteral("anchor-type"), QStringLiteral("as-char"));
-            writer.writeStartElement(drawNS, QString::fromLatin1("image"));
-            writer.writeAttribute(xlinkNS, QString::fromLatin1("href"), filename);
+            writer.writeAttribute(svgNS, u"width", pixelToPoint(width));
+            writer.writeAttribute(svgNS, u"height", pixelToPoint(height));
+            writer.writeAttribute(textNS, u"anchor-type", u"as-char");
+            writer.writeStartElement(drawNS, u"image");
+            writer.writeAttribute(xlinkNS, u"href", filename);
             writer.writeEndElement(); // image
         }
     }
@@ -480,7 +485,7 @@ void QTextOdfWriter::writeInlineCharacter(QXmlStreamWriter &writer, const QTextF
 
 void QTextOdfWriter::writeFormats(QXmlStreamWriter &writer, const QSet<int> &formats) const
 {
-    writer.writeStartElement(officeNS, QString::fromLatin1("automatic-styles"));
+    writer.writeStartElement(officeNS, u"automatic-styles");
     QList<QTextFormat> allStyles = m_document->allFormats();
     for (int formatIndex : formats) {
         QTextFormat textFormat = allStyles.at(formatIndex);
@@ -511,34 +516,35 @@ void QTextOdfWriter::writeFormats(QXmlStreamWriter &writer, const QSet<int> &for
 
 void QTextOdfWriter::writeBlockFormat(QXmlStreamWriter &writer, const QTextBlockFormat &format, int formatIndex) const
 {
-    writer.writeStartElement(styleNS, QString::fromLatin1("style"));
-    writer.writeAttribute(styleNS, QString::fromLatin1("name"), QString::fromLatin1("p%1").arg(formatIndex));
-    writer.writeAttribute(styleNS, QString::fromLatin1("family"), QString::fromLatin1("paragraph"));
-    writer.writeStartElement(styleNS, QString::fromLatin1("paragraph-properties"));
+    writer.writeStartElement(styleNS, u"style");
+    writer.writeAttribute(styleNS, u"name", QString::fromLatin1("p%1").arg(formatIndex));
+    writer.writeAttribute(styleNS, u"family", u"paragraph");
+    writer.writeStartElement(styleNS, u"paragraph-properties");
 
     if (format.hasProperty(QTextBlockFormat::LineHeightType)) {
         const int blockLineHeightType = format.lineHeightType();
         const qreal blockLineHeight = format.lineHeight();
-        QString type, value;
+        QStringView type;
+        QString value;
         switch (blockLineHeightType) {
         case QTextBlockFormat::SingleHeight:
-            type = QString::fromLatin1("line-height");
-            value = QString::fromLatin1("100%");
+            type = u"line-height";
+            value = u"100%"_s;
             break;
         case QTextBlockFormat::ProportionalHeight:
-            type = QString::fromLatin1("line-height");
-            value = QString::number(blockLineHeight) + QString::fromLatin1("%");
+            type = u"line-height";
+            value = QString::number(blockLineHeight) + u"%";
             break;
         case QTextBlockFormat::FixedHeight:
-            type = QString::fromLatin1("line-height");
+            type = u"line-height";
             value = pixelToPoint(qMax(qreal(0.), blockLineHeight));
             break;
         case QTextBlockFormat::MinimumHeight:
-            type = QString::fromLatin1("line-height-at-least");
+            type = u"line-height-at-least";
             value = pixelToPoint(qMax(qreal(0.), blockLineHeight));
             break;
         case QTextBlockFormat::LineDistanceHeight:
-            type = QString::fromLatin1("line-spacing");
+            type = u"line-spacing";
             value = pixelToPoint(qMax(qreal(0.), blockLineHeight));
         }
 
@@ -548,67 +554,75 @@ void QTextOdfWriter::writeBlockFormat(QXmlStreamWriter &writer, const QTextBlock
 
     if (format.hasProperty(QTextFormat::BlockAlignment)) {
         const Qt::Alignment alignment = format.alignment() & Qt::AlignHorizontal_Mask;
-        QString value;
-        if (alignment == Qt::AlignLeading)
-            value = QString::fromLatin1("start");
-        else if (alignment == Qt::AlignTrailing)
-            value = QString::fromLatin1("end");
-        else if (alignment == (Qt::AlignLeft | Qt::AlignAbsolute))
-            value = QString::fromLatin1("left");
-        else if (alignment == (Qt::AlignRight | Qt::AlignAbsolute))
-            value = QString::fromLatin1("right");
-        else if (alignment == Qt::AlignHCenter)
-            value = QString::fromLatin1("center");
-        else if (alignment == Qt::AlignJustify)
-            value = QString::fromLatin1("justify");
-        else
+        QStringView value;
+        switch (alignment) {
+        case Qt::AlignLeading:
+            value = u"start";
+            break;
+        case Qt::AlignTrailing:
+            value = u"end";
+            break;
+        case Qt::AlignLeft | Qt::AlignAbsolute:
+            value = u"left";
+            break;
+        case Qt::AlignRight | Qt::AlignAbsolute:
+            value = u"right";
+            break;
+        case Qt::AlignHCenter:
+            value = u"center";
+            break;
+        case Qt::AlignJustify:
+            value = u"justify";
+            break;
+        default:
             qWarning() << "QTextOdfWriter: unsupported paragraph alignment; " << format.alignment();
-        if (! value.isNull())
-            writer.writeAttribute(foNS, QString::fromLatin1("text-align"), value);
+            break;
+        }
+        if (!value.isNull())
+            writer.writeAttribute(foNS, u"text-align", value);
     }
 
     if (format.hasProperty(QTextFormat::BlockTopMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-top"), pixelToPoint(qMax(qreal(0.), format.topMargin())) );
+        writer.writeAttribute(foNS, u"margin-top", pixelToPoint(qMax(qreal(0.), format.topMargin())) );
     if (format.hasProperty(QTextFormat::BlockBottomMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-bottom"), pixelToPoint(qMax(qreal(0.), format.bottomMargin())) );
+        writer.writeAttribute(foNS, u"margin-bottom", pixelToPoint(qMax(qreal(0.), format.bottomMargin())) );
     if (format.hasProperty(QTextFormat::BlockLeftMargin) || format.hasProperty(QTextFormat::BlockIndent))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-left"), pixelToPoint(qMax(qreal(0.),
+        writer.writeAttribute(foNS, u"margin-left", pixelToPoint(qMax(qreal(0.),
             format.leftMargin() + format.indent())));
     if (format.hasProperty(QTextFormat::BlockRightMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-right"), pixelToPoint(qMax(qreal(0.), format.rightMargin())) );
+        writer.writeAttribute(foNS, u"margin-right", pixelToPoint(qMax(qreal(0.), format.rightMargin())) );
     if (format.hasProperty(QTextFormat::TextIndent))
-        writer.writeAttribute(foNS, QString::fromLatin1("text-indent"), pixelToPoint(format.textIndent()));
+        writer.writeAttribute(foNS, u"text-indent", pixelToPoint(format.textIndent()));
     if (format.hasProperty(QTextFormat::PageBreakPolicy)) {
         if (format.pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore)
-            writer.writeAttribute(foNS, QString::fromLatin1("break-before"), QString::fromLatin1("page"));
+            writer.writeAttribute(foNS, u"break-before", u"page");
         if (format.pageBreakPolicy() & QTextFormat::PageBreak_AlwaysAfter)
-            writer.writeAttribute(foNS, QString::fromLatin1("break-after"), QString::fromLatin1("page"));
+            writer.writeAttribute(foNS, u"break-after", u"page");
     }
     if (format.hasProperty(QTextFormat::BackgroundBrush)) {
         QBrush brush = format.background();
-        writer.writeAttribute(foNS, QString::fromLatin1("background-color"), brush.color().name());
+        writer.writeAttribute(foNS, u"background-color", brush.color().name());
     }
     if (format.hasProperty(QTextFormat::BlockNonBreakableLines))
-        writer.writeAttribute(foNS, QString::fromLatin1("keep-together"),
-                format.nonBreakableLines() ? QString::fromLatin1("true") : QString::fromLatin1("false"));
+        writer.writeAttribute(foNS, u"keep-together",
+                              format.nonBreakableLines() ? u"true" : u"false");
     if (format.hasProperty(QTextFormat::TabPositions)) {
-        QList<QTextOption::Tab> tabs = format.tabPositions();
-        writer.writeStartElement(styleNS, QString::fromLatin1("tab-stops"));
-        QList<QTextOption::Tab>::Iterator iterator = tabs.begin();
-        while(iterator != tabs.end()) {
-            writer.writeEmptyElement(styleNS, QString::fromLatin1("tab-stop"));
-            writer.writeAttribute(styleNS, QString::fromLatin1("position"), pixelToPoint(iterator->position) );
-            QString type;
-            switch(iterator->type) {
-            case QTextOption::DelimiterTab: type = QString::fromLatin1("char"); break;
-            case QTextOption::LeftTab: type = QString::fromLatin1("left"); break;
-            case QTextOption::RightTab: type = QString::fromLatin1("right"); break;
-            case QTextOption::CenterTab: type = QString::fromLatin1("center"); break;
+        const QList<QTextOption::Tab> tabs = format.tabPositions();
+        writer.writeStartElement(styleNS, u"tab-stops");
+        for (const auto &tab : tabs) {
+            writer.writeEmptyElement(styleNS, u"tab-stop");
+            writer.writeAttribute(styleNS, u"position", pixelToPoint(tab.position) );
+            QStringView type;
+            switch (tab.type) {
+            case QTextOption::DelimiterTab: type = u"char"; break;
+            case QTextOption::LeftTab: type = u"left"; break;
+            case QTextOption::RightTab: type = u"right"; break;
+            case QTextOption::CenterTab: type = u"center"; break;
             }
-            writer.writeAttribute(styleNS, QString::fromLatin1("type"), type);
-            if (!iterator->delimiter.isNull())
-                writer.writeAttribute(styleNS, QString::fromLatin1("char"), iterator->delimiter);
-            ++iterator;
+            if (!type.isEmpty())
+                writer.writeAttribute(styleNS, u"type", type);
+            if (!tab.delimiter.isNull())
+                writer.writeAttribute(styleNS, u"char", tab.delimiter);
         }
 
         writer.writeEndElement(); // tab-stops
@@ -620,10 +634,10 @@ void QTextOdfWriter::writeBlockFormat(QXmlStreamWriter &writer, const QTextBlock
 
 void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextCharFormat &format, int formatIndex) const
 {
-    writer.writeStartElement(styleNS, QString::fromLatin1("style"));
-    writer.writeAttribute(styleNS, QString::fromLatin1("name"), QString::fromLatin1("c%1").arg(formatIndex));
-    writer.writeAttribute(styleNS, QString::fromLatin1("family"), QString::fromLatin1("text"));
-    writer.writeEmptyElement(styleNS, QString::fromLatin1("text-properties"));
+    writer.writeStartElement(styleNS, u"style");
+    writer.writeAttribute(styleNS, u"name", QString::fromLatin1("c%1").arg(formatIndex));
+    writer.writeAttribute(styleNS, u"family", u"text");
+    writer.writeEmptyElement(styleNS, u"text-properties");
 
     const QFont defaultFont = m_document->defaultFont();
     const uint defaultFontResolveMask = defaultFont.resolveMask();
@@ -632,7 +646,7 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
         || (defaultFontResolveMask & QFont::StyleResolved)) {
         const bool italic = format.hasProperty(QTextFormat::FontItalic) ? format.fontItalic() : defaultFont.italic();
         if (italic)
-            writer.writeAttribute(foNS, QString::fromLatin1("font-style"), QString::fromLatin1("italic"));
+            writer.writeAttribute(foNS, u"font-style", u"italic");
     }
 
     if (format.hasProperty(QTextFormat::FontWeight)
@@ -642,12 +656,8 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
                          : defaultFont.weight();
 
         if (weight != QFont::Normal) {
-            QString value;
-            if (weight == QFont::Bold)
-                value = QString::fromLatin1("bold");
-            else
-                value = QString::number(weight);
-            writer.writeAttribute(foNS, QString::fromLatin1("font-weight"), value);
+            const QString value = weight == QFont::Bold ? u"bold"_s : QString::number(weight);
+            writer.writeAttribute(foNS, u"font-weight", value);
         }
     }
 
@@ -658,9 +668,9 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
                                     || format.hasProperty(QTextFormat::FontFamilies))
                                         ? format.fontFamilies().toStringList().value(0, QString())
                                         : defaultFont.family();
-        writer.writeAttribute(foNS, QString::fromLatin1("font-family"), fontFamily);
+        writer.writeAttribute(foNS, u"font-family", fontFamily);
     } else {
-        writer.writeAttribute(foNS, QString::fromLatin1("font-family"), QString::fromLatin1("Sans")); // Qt default
+        writer.writeAttribute(foNS, u"font-family", u"Sans"); // Qt default
     }
 
     if (format.hasProperty(QTextFormat::FontPointSize)
@@ -668,7 +678,7 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
         const qreal pointSize = format.hasProperty(QTextFormat::FontPointSize)
                                     ? format.fontPointSize()
                                     : defaultFont.pointSizeF();
-        writer.writeAttribute(foNS, QString::fromLatin1("font-size"), QString::fromLatin1("%1pt").arg(pointSize));
+        writer.writeAttribute(foNS, u"font-size", QString::fromLatin1("%1pt").arg(pointSize));
     }
 
     if (format.hasProperty(QTextFormat::FontCapitalization)
@@ -678,15 +688,15 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
                                                    : defaultFont.capitalization();
         switch(capitalization) {
         case QFont::MixedCase:
-            writer.writeAttribute(foNS, QString::fromLatin1("text-transform"), QString::fromLatin1("none")); break;
+            writer.writeAttribute(foNS, u"text-transform", u"none"); break;
         case QFont::AllUppercase:
-            writer.writeAttribute(foNS, QString::fromLatin1("text-transform"), QString::fromLatin1("uppercase")); break;
+            writer.writeAttribute(foNS, u"text-transform", u"uppercase"); break;
         case QFont::AllLowercase:
-            writer.writeAttribute(foNS, QString::fromLatin1("text-transform"), QString::fromLatin1("lowercase")); break;
+            writer.writeAttribute(foNS, u"text-transform", u"lowercase"); break;
         case QFont::Capitalize:
-            writer.writeAttribute(foNS, QString::fromLatin1("text-transform"), QString::fromLatin1("capitalize")); break;
+            writer.writeAttribute(foNS, u"text-transform", u"capitalize"); break;
         case QFont::SmallCaps:
-            writer.writeAttribute(foNS, QString::fromLatin1("font-variant"), QString::fromLatin1("small-caps")); break;
+            writer.writeAttribute(foNS, u"font-variant", u"small-caps"); break;
         }
     }
 
@@ -695,7 +705,7 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
         const qreal letterSpacing = format.hasProperty(QTextFormat::FontLetterSpacing)
                                         ? format.fontLetterSpacing()
                                         : defaultFont.letterSpacing();
-        writer.writeAttribute(foNS, QString::fromLatin1("letter-spacing"), pixelToPoint(letterSpacing));
+        writer.writeAttribute(foNS, u"letter-spacing", pixelToPoint(letterSpacing));
     }
 
     if (format.hasProperty(QTextFormat::FontWordSpacing)
@@ -704,7 +714,7 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
                                       ? format.fontWordSpacing()
                                       : defaultFont.wordSpacing();
         if (wordSpacing != 0)
-            writer.writeAttribute(foNS, QString::fromLatin1("word-spacing"), pixelToPoint(wordSpacing));
+            writer.writeAttribute(foNS, u"word-spacing", pixelToPoint(wordSpacing));
     }
 
     if (format.hasProperty(QTextFormat::FontUnderline)
@@ -713,8 +723,7 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
         const bool underline = format.hasProperty(QTextFormat::FontUnderline)
                                    ? format.fontUnderline()
                                    : defaultFont.underline();
-        writer.writeAttribute(styleNS, QString::fromLatin1("text-underline-type"),
-                underline ? QString::fromLatin1("single") : QString::fromLatin1("none"));
+        writer.writeAttribute(styleNS, u"text-underline-type", underline ? u"single" : u"none");
     }
 
     if (format.hasProperty(QTextFormat::FontOverline)) {
@@ -726,44 +735,45 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
         const bool strikeOut = format.hasProperty(QTextFormat::FontStrikeOut)
                                    ? format.fontStrikeOut()
                                    : defaultFont.strikeOut();
-        writer.writeAttribute(styleNS,QString::fromLatin1( "text-line-through-type"),
-                strikeOut ? QString::fromLatin1("single") : QString::fromLatin1("none"));
+        writer.writeAttribute(styleNS, u"text-line-through-type", strikeOut ? u"single" : u"none");
     }
 
     if (format.hasProperty(QTextFormat::TextUnderlineColor))
-        writer.writeAttribute(styleNS, QString::fromLatin1("text-underline-color"), format.underlineColor().name());
+        writer.writeAttribute(styleNS, u"text-underline-color", format.underlineColor().name());
     if (format.hasProperty(QTextFormat::FontFixedPitch)) {
         //   bool   fontFixedPitch () const  TODO
     }
     if (format.hasProperty(QTextFormat::TextUnderlineStyle)) {
-        QString value;
+        QStringView value;
         switch (format.underlineStyle()) {
-        case QTextCharFormat::NoUnderline: value = QString::fromLatin1("none"); break;
-        case QTextCharFormat::SingleUnderline: value = QString::fromLatin1("solid"); break;
-        case QTextCharFormat::DashUnderline: value = QString::fromLatin1("dash"); break;
-        case QTextCharFormat::DotLine: value = QString::fromLatin1("dotted"); break;
-        case QTextCharFormat::DashDotLine: value = QString::fromLatin1("dash-dot"); break;
-        case QTextCharFormat::DashDotDotLine: value = QString::fromLatin1("dot-dot-dash"); break;
-        case QTextCharFormat::WaveUnderline: value = QString::fromLatin1("wave"); break;
-        case QTextCharFormat::SpellCheckUnderline: value = QString::fromLatin1("none"); break;
+        case QTextCharFormat::NoUnderline: value = u"none"; break;
+        case QTextCharFormat::SingleUnderline: value = u"solid"; break;
+        case QTextCharFormat::DashUnderline: value = u"dash"; break;
+        case QTextCharFormat::DotLine: value = u"dotted"; break;
+        case QTextCharFormat::DashDotLine: value = u"dash-dot"; break;
+        case QTextCharFormat::DashDotDotLine: value = u"dot-dot-dash"; break;
+        case QTextCharFormat::WaveUnderline: value = u"wave"; break;
+        case QTextCharFormat::SpellCheckUnderline: value = u"none"; break;
         }
-        writer.writeAttribute(styleNS, QString::fromLatin1("text-underline-style"), value);
+        if (!value.isEmpty())
+            writer.writeAttribute(styleNS, u"text-underline-style", value);
     }
     if (format.hasProperty(QTextFormat::TextVerticalAlignment)) {
-        QString value;
+        QStringView value;
         switch (format.verticalAlignment()) {
         case QTextCharFormat::AlignMiddle:
-        case QTextCharFormat::AlignNormal: value = QString::fromLatin1("0%"); break;
-        case QTextCharFormat::AlignSuperScript: value = QString::fromLatin1("super"); break;
-        case QTextCharFormat::AlignSubScript: value = QString::fromLatin1("sub"); break;
-        case QTextCharFormat::AlignTop: value = QString::fromLatin1("100%"); break;
-        case QTextCharFormat::AlignBottom : value = QString::fromLatin1("-100%"); break;
+        case QTextCharFormat::AlignNormal: value = u"0%"; break;
+        case QTextCharFormat::AlignSuperScript: value = u"super"; break;
+        case QTextCharFormat::AlignSubScript: value = u"sub"; break;
+        case QTextCharFormat::AlignTop: value = u"100%"; break;
+        case QTextCharFormat::AlignBottom : value = u"-100%"; break;
         case QTextCharFormat::AlignBaseline: break;
         }
-        writer.writeAttribute(styleNS, QString::fromLatin1("text-position"), value);
+        if (!value.isEmpty())
+            writer.writeAttribute(styleNS, u"text-position", value);
     }
     if (format.hasProperty(QTextFormat::TextOutline))
-        writer.writeAttribute(styleNS, QString::fromLatin1("text-outline"), QString::fromLatin1("true"));
+        writer.writeAttribute(styleNS, u"text-outline", u"true");
     if (format.hasProperty(QTextFormat::TextToolTip)) {
         //   QString   toolTip () const  TODO
     }
@@ -778,11 +788,11 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
     }
     if (format.hasProperty(QTextFormat::ForegroundBrush)) {
         QBrush brush = format.foreground();
-        writer.writeAttribute(foNS, QString::fromLatin1("color"), brush.color().name());
+        writer.writeAttribute(foNS, u"color", brush.color().name());
     }
     if (format.hasProperty(QTextFormat::BackgroundBrush)) {
         QBrush brush = format.background();
-        writer.writeAttribute(foNS, QString::fromLatin1("background-color"), brush.color().name());
+        writer.writeAttribute(foNS, u"background-color", brush.color().name());
     }
 
     writer.writeEndElement(); // style
@@ -790,36 +800,36 @@ void QTextOdfWriter::writeCharacterFormat(QXmlStreamWriter &writer, const QTextC
 
 void QTextOdfWriter::writeListFormat(QXmlStreamWriter &writer, const QTextListFormat &format, int formatIndex) const
 {
-    writer.writeStartElement(textNS, QString::fromLatin1("list-style"));
-    writer.writeAttribute(styleNS, QString::fromLatin1("name"), QString::fromLatin1("L%1").arg(formatIndex));
+    writer.writeStartElement(textNS, u"list-style");
+    writer.writeAttribute(styleNS, u"name", QString::fromLatin1("L%1").arg(formatIndex));
 
     QTextListFormat::Style style = format.style();
     if (style == QTextListFormat::ListDecimal || style == QTextListFormat::ListLowerAlpha
             || style == QTextListFormat::ListUpperAlpha
             || style == QTextListFormat::ListLowerRoman
             || style == QTextListFormat::ListUpperRoman) {
-        writer.writeStartElement(textNS, QString::fromLatin1("list-level-style-number"));
-        writer.writeAttribute(styleNS, QString::fromLatin1("num-format"), bulletChar(style));
+        writer.writeStartElement(textNS, u"list-level-style-number");
+        writer.writeAttribute(styleNS, u"num-format", bulletChar(style));
 
         if (format.hasProperty(QTextFormat::ListNumberSuffix))
-            writer.writeAttribute(styleNS, QString::fromLatin1("num-suffix"), format.numberSuffix());
+            writer.writeAttribute(styleNS, u"num-suffix", format.numberSuffix());
         else
-            writer.writeAttribute(styleNS, QString::fromLatin1("num-suffix"), QString::fromLatin1("."));
+            writer.writeAttribute(styleNS, u"num-suffix", u".");
 
         if (format.hasProperty(QTextFormat::ListNumberPrefix))
-            writer.writeAttribute(styleNS, QString::fromLatin1("num-prefix"), format.numberPrefix());
+            writer.writeAttribute(styleNS, u"num-prefix", format.numberPrefix());
 
     } else {
-        writer.writeStartElement(textNS, QString::fromLatin1("list-level-style-bullet"));
-        writer.writeAttribute(textNS, QString::fromLatin1("bullet-char"), bulletChar(style));
+        writer.writeStartElement(textNS, u"list-level-style-bullet");
+        writer.writeAttribute(textNS, u"bullet-char", bulletChar(style));
     }
 
-    writer.writeAttribute(textNS, QString::fromLatin1("level"), QString::number(format.indent()));
-    writer.writeEmptyElement(styleNS, QString::fromLatin1("list-level-properties"));
-    writer.writeAttribute(foNS, QString::fromLatin1("text-align"), QString::fromLatin1("start"));
+    writer.writeAttribute(textNS, u"level", QString::number(format.indent()));
+    writer.writeEmptyElement(styleNS, u"list-level-properties");
+    writer.writeAttribute(foNS, u"text-align", u"start");
     QString spacing = QString::fromLatin1("%1mm").arg(format.indent() * 8);
-    writer.writeAttribute(textNS, QString::fromLatin1("space-before"), spacing);
-    //writer.writeAttribute(textNS, QString::fromLatin1("min-label-width"), spacing);
+    writer.writeAttribute(textNS, u"space-before", spacing);
+    //writer.writeAttribute(textNS, u"min-label-width", spacing);
 
     writer.writeEndElement(); // list-level-style-*
     writer.writeEndElement(); // list-style
@@ -827,18 +837,18 @@ void QTextOdfWriter::writeListFormat(QXmlStreamWriter &writer, const QTextListFo
 
 void QTextOdfWriter::writeFrameFormat(QXmlStreamWriter &writer, const QTextFrameFormat &format, int formatIndex) const
 {
-    writer.writeStartElement(styleNS, QString::fromLatin1("style"));
-    writer.writeAttribute(styleNS, QString::fromLatin1("name"), QString::fromLatin1("s%1").arg(formatIndex));
-    writer.writeAttribute(styleNS, QString::fromLatin1("family"), QString::fromLatin1("section"));
-    writer.writeEmptyElement(styleNS, QString::fromLatin1("section-properties"));
+    writer.writeStartElement(styleNS, u"style");
+    writer.writeAttribute(styleNS, u"name", QString::fromLatin1("s%1").arg(formatIndex));
+    writer.writeAttribute(styleNS, u"family", u"section");
+    writer.writeEmptyElement(styleNS, u"section-properties");
     if (format.hasProperty(QTextFormat::FrameTopMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-top"), pixelToPoint(qMax(qreal(0.), format.topMargin())) );
+        writer.writeAttribute(foNS, u"margin-top", pixelToPoint(qMax(qreal(0.), format.topMargin())) );
     if (format.hasProperty(QTextFormat::FrameBottomMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-bottom"), pixelToPoint(qMax(qreal(0.), format.bottomMargin())) );
+        writer.writeAttribute(foNS, u"margin-bottom", pixelToPoint(qMax(qreal(0.), format.bottomMargin())) );
     if (format.hasProperty(QTextFormat::FrameLeftMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-left"), pixelToPoint(qMax(qreal(0.), format.leftMargin())) );
+        writer.writeAttribute(foNS, u"margin-left", pixelToPoint(qMax(qreal(0.), format.leftMargin())) );
     if (format.hasProperty(QTextFormat::FrameRightMargin))
-        writer.writeAttribute(foNS, QString::fromLatin1("margin-right"), pixelToPoint(qMax(qreal(0.), format.rightMargin())) );
+        writer.writeAttribute(foNS, u"margin-right", pixelToPoint(qMax(qreal(0.), format.rightMargin())) );
 
     writer.writeEndElement(); // style
 
@@ -856,61 +866,59 @@ void QTextOdfWriter::writeFrameFormat(QXmlStreamWriter &writer, const QTextFrame
 void QTextOdfWriter::writeTableFormat(QXmlStreamWriter &writer, const QTextTableFormat &format, int formatIndex) const
 {
     // start writing table style element
-    writer.writeStartElement(styleNS, QString::fromLatin1("style"));
-    writer.writeAttribute(styleNS, QString::fromLatin1("name"),
-                          QString::fromLatin1("Table%1").arg(formatIndex));
-    writer.writeAttribute(styleNS, QString::fromLatin1("family"), QString::fromLatin1("table"));
-    writer.writeEmptyElement(styleNS, QString::fromLatin1("table-properties"));
+    writer.writeStartElement(styleNS, u"style");
+    writer.writeAttribute(styleNS, u"name", QString::fromLatin1("Table%1").arg(formatIndex));
+    writer.writeAttribute(styleNS, u"family", u"table");
+    writer.writeEmptyElement(styleNS, u"table-properties");
 
     if (m_tableFormatsWithBorders.contains(formatIndex))
         writer.writeAttribute(tableNS, u"border-model",
                               format.borderCollapse() ? u"collapsing" : u"separating");
 
-    const char* align = nullptr;
+    QStringView align;
     switch (format.alignment()) {
     case Qt::AlignLeft:
-        align = "left";
+        align = u"left";
         break;
     case Qt::AlignRight:
-        align = "right";
+        align = u"right";
         break;
     case Qt::AlignHCenter:
-        align = "center";
+        align = u"center";
         break;
     case Qt::AlignJustify:
-        align = "margins";
+        align = u"margins";
         break;
     }
-    if (align)
-       writer.writeAttribute(tableNS, QString::fromLatin1("align"), QString::fromLatin1(align));
+    if (!align.isNull())
+       writer.writeAttribute(tableNS, u"align", align);
     if (format.width().rawValue()) {
-        writer.writeAttribute(styleNS, QString::fromLatin1("width"),
+        writer.writeAttribute(styleNS, u"width",
                               QString::number(format.width().rawValue()) + "pt"_L1);
     }
     writer.writeEndElement();
     // start writing table-column style element
-    if (format.columnWidthConstraints().size()) {
+    const auto &columnWidthConstraints = format.columnWidthConstraints();
+    if (!columnWidthConstraints.empty()) {
         // write table-column-properties for columns with constraints
         m_tableFormatsWithColWidthConstraints.insert(formatIndex); // needed for linking of columns to styles
-        for (int colit = 0; colit < format.columnWidthConstraints().size(); ++colit) {
-            writer.writeStartElement(styleNS, QString::fromLatin1("style"));
-            writer.writeAttribute(styleNS, QString::fromLatin1("name"),
+        for (qsizetype colit = 0; colit < columnWidthConstraints.size(); ++colit) {
+            const auto &constraint = columnWidthConstraints.at(colit);
+            writer.writeStartElement(styleNS, u"style");
+            writer.writeAttribute(styleNS, u"name",
                                   QString::fromLatin1("Table%1.%2").arg(formatIndex).arg(colit));
-            writer.writeAttribute(styleNS, QString::fromLatin1("family"), QString::fromLatin1("table-column"));
-            writer.writeEmptyElement(styleNS, QString::fromLatin1("table-column-properties"));
-            QString columnWidth;
-            if (format.columnWidthConstraints().at(colit).type() == QTextLength::PercentageLength) {
-                columnWidth = QString::number(format.columnWidthConstraints().at(colit).rawValue())
-                        + "%"_L1;
-            } else if (format.columnWidthConstraints().at(colit).type() == QTextLength::FixedLength) {
-                columnWidth = QString::number(format.columnWidthConstraints().at(colit).rawValue())
-                        + "pt"_L1;
+            writer.writeAttribute(styleNS, u"family", u"table-column");
+            writer.writeEmptyElement(styleNS, u"table-column-properties");
+            QByteArray columnWidth;
+            if (constraint.type() == QTextLength::PercentageLength) {
+                columnWidth = QByteArray::number(constraint.rawValue()) + "%";
+            } else if (constraint.type() == QTextLength::FixedLength) {
+                columnWidth = QByteArray::number(constraint.rawValue()) + "pt";
             } else {
                 //!! HARD-CODING variableWidth Constraints to 100% / nr constraints
-                columnWidth = QString::number(100 / format.columnWidthConstraints().size())
-                                      + "%"_L1;
+                columnWidth = QByteArray::number(100 / columnWidthConstraints.size()) + "%";
             }
-            writer.writeAttribute(styleNS, QString::fromLatin1("column-width"), columnWidth);
+            writer.writeAttribute(styleNS, u"column-width", columnWidth);
             writer.writeEndElement();
         }
     }
@@ -959,8 +967,9 @@ void QTextOdfWriter::writeTableCellFormat(QXmlStreamWriter &writer,
                                           const QList<QTextFormat> &styles) const
 {
     // check if cell is in a table with border
-    if (m_cellFormatsInTablesWithBorders.contains(formatIndex)) {
-        const QList<int> tableIdVector = m_cellFormatsInTablesWithBorders.value(formatIndex);
+    auto it = m_cellFormatsInTablesWithBorders.find(formatIndex);
+    if (it != m_cellFormatsInTablesWithBorders.end()) {
+        const QList<int> &tableIdVector = *it;
         for (const auto &tableId : tableIdVector) {
             const auto &tmpStyle = styles.at(tableId);
             if (tmpStyle.isTableFormat()) {
@@ -980,10 +989,10 @@ void QTextOdfWriter::writeTableCellFormat(QXmlStreamWriter &writer,
 void QTextOdfWriter::tableCellStyleElement(QXmlStreamWriter &writer, int formatIndex,
                                            const QTextTableCellFormat &format, bool hasBorder) const
 {
-    writer.writeStartElement(styleNS, QString::fromLatin1("style"));
-    writer.writeAttribute(styleNS, QString::fromLatin1("name"), QString::fromLatin1("T%1").arg(formatIndex));
-    writer.writeAttribute(styleNS, QString::fromLatin1("family"), QString::fromLatin1("table-cell"));
-    writer.writeEmptyElement(styleNS, QString::fromLatin1("table-cell-properties"));
+    writer.writeStartElement(styleNS, u"style");
+    writer.writeAttribute(styleNS, u"name", QString::fromLatin1("T%1").arg(formatIndex));
+    writer.writeAttribute(styleNS, u"family", u"table-cell");
+    writer.writeEmptyElement(styleNS, u"table-cell-properties");
     if (hasBorder) {
         auto writeBorder = [&](QAnyStringView borderName, qreal size, QTextFrameFormat::BorderStyle style, const QBrush &brush)
         {
@@ -1029,18 +1038,18 @@ void QTextOdfWriter::tableCellStyleElement(QXmlStreamWriter &writer, int formatI
     }
 
     if (format.hasProperty(QTextFormat::TextVerticalAlignment)) {
-        QString pos;
+        QStringView pos;
         switch (format.verticalAlignment()) {  // TODO - review: doesn't handle all cases
         case QTextCharFormat::AlignMiddle:
-            pos = QString::fromLatin1("middle"); break;
+            pos = u"middle"; break;
         case QTextCharFormat::AlignTop:
-            pos = QString::fromLatin1("top"); break;
+            pos = u"top"; break;
         case QTextCharFormat::AlignBottom:
-            pos = QString::fromLatin1("bottom"); break;
+            pos = u"bottom"; break;
         default:
-            pos = QString::fromLatin1("automatic"); break;
+            pos = u"automatic"; break;
         }
-        writer.writeAttribute(styleNS, QString::fromLatin1("vertical-align"), pos);
+        writer.writeAttribute(styleNS, u"vertical-align", pos);
     }
 
     // TODO
@@ -1089,39 +1098,32 @@ bool QTextOdfWriter::writeAll()
     writer.setAutoFormatting(true);
     writer.setAutoFormattingIndent(2);
 
-    writer.writeNamespace(officeNS, QString::fromLatin1("office"));
-    writer.writeNamespace(textNS, QString::fromLatin1("text"));
-    writer.writeNamespace(styleNS, QString::fromLatin1("style"));
-    writer.writeNamespace(foNS, QString::fromLatin1("fo"));
-    writer.writeNamespace(tableNS, QString::fromLatin1("table"));
-    writer.writeNamespace(drawNS, QString::fromLatin1("draw"));
-    writer.writeNamespace(xlinkNS, QString::fromLatin1("xlink"));
-    writer.writeNamespace(svgNS, QString::fromLatin1("svg"));
+    writer.writeNamespace(officeNS, u"office");
+    writer.writeNamespace(textNS, u"text");
+    writer.writeNamespace(styleNS, u"style");
+    writer.writeNamespace(foNS, u"fo");
+    writer.writeNamespace(tableNS, u"table");
+    writer.writeNamespace(drawNS, u"draw");
+    writer.writeNamespace(xlinkNS, u"xlink");
+    writer.writeNamespace(svgNS, u"svg");
     writer.writeStartDocument();
-    writer.writeStartElement(officeNS, QString::fromLatin1("document-content"));
-    writer.writeAttribute(officeNS, QString::fromLatin1("version"), QString::fromLatin1("1.2"));
+    writer.writeStartElement(officeNS, u"document-content");
+    writer.writeAttribute(officeNS, u"version", u"1.2");
 
-    // add fragments. (for character formats)
-    QTextDocumentPrivate::FragmentIterator fragIt = QTextDocumentPrivate::get(m_document)->begin();
     QSet<int> formats;
-    while (fragIt != QTextDocumentPrivate::get(m_document)->end()) {
-        const QTextFragmentData * const frag = fragIt.value();
-        formats << frag->format;
-        ++fragIt;
-    }
+    // add fragments. (for character formats)
+    const QTextDocumentPrivate::FragmentMap &fragments = QTextDocumentPrivate::get(m_document)->fragmentMap();
+    for (const auto *fragment : fragments)
+        formats << fragment->format;
 
     // add blocks (for blockFormats)
-    QTextDocumentPrivate::BlockMap &blocks = const_cast<QTextDocumentPrivate *>(QTextDocumentPrivate::get(m_document))->blockMap();
-    QTextDocumentPrivate::BlockMap::Iterator blockIt = blocks.begin();
-    while (blockIt != blocks.end()) {
-        const QTextBlockData * const block = blockIt.value();
+    const QTextDocumentPrivate::BlockMap &blocks = QTextDocumentPrivate::get(m_document)->blockMap();
+    for (const auto *block : blocks)
         formats << block->format;
-        ++blockIt;
-    }
 
     // add objects for lists, frames and tables
     const QList<QTextFormat> allFormats = m_document->allFormats();
-    const QList<int> copy = formats.values();
+    const QSet<int> copy = formats;
     for (auto index : copy) {
         QTextObject *object = m_document->objectForFormat(allFormats[index]);
         if (object) {
@@ -1135,12 +1137,14 @@ bool QTextOdfWriter::writeAll()
                     for (int rowindex = 0; rowindex < tableobject->rows(); ++rowindex) {
                         for (int colindex = 0; colindex < tableobject->columns(); ++colindex) {
                             const int cellFormatID = tableobject->cellAt(rowindex, colindex).tableCellFormatIndex();
-                            QList<int> tableIdsTmp;
-                            if (m_cellFormatsInTablesWithBorders.contains(cellFormatID))
-                                tableIdsTmp = m_cellFormatsInTablesWithBorders.value(cellFormatID);
-                            if (!tableIdsTmp.contains(tableID))
-                                tableIdsTmp.append(tableID);
-                            m_cellFormatsInTablesWithBorders.insert(cellFormatID, tableIdsTmp);
+                            auto it = m_cellFormatsInTablesWithBorders.find(cellFormatID);
+                            if (it == m_cellFormatsInTablesWithBorders.end()) {
+                                m_cellFormatsInTablesWithBorders.insert(cellFormatID, { tableID });
+                            } else {
+                                auto &val = *it;
+                                if (!val.contains(tableID))
+                                    val.append(tableID);
+                            }
                         }
                     }
                 }
@@ -1150,8 +1154,8 @@ bool QTextOdfWriter::writeAll()
 
     writeFormats(writer, formats);
 
-    writer.writeStartElement(officeNS, QString::fromLatin1("body"));
-    writer.writeStartElement(officeNS, QString::fromLatin1("text"));
+    writer.writeStartElement(officeNS, u"body");
+    writer.writeStartElement(officeNS, u"text");
     QTextFrame *rootFrame = m_document->rootFrame();
     writeFrame(writer, rootFrame);
     writer.writeEndElement(); // text

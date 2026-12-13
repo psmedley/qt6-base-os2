@@ -68,8 +68,7 @@ bool QCoreTextFontEngine::ct_getSfntTable(void *user_data, uint tag, uchar *buff
     if (buffer && int(*length) >= tableLength)
         CFDataGetBytes(table, CFRangeMake(0, tableLength), buffer);
     *length = tableLength;
-    Q_ASSERT(int(*length) > 0);
-    return true;
+    return *length > 0;
 }
 
 QFont::Weight QCoreTextFontEngine::qtWeightFromCFWeight(float value)
@@ -321,8 +320,7 @@ glyph_t QCoreTextFontEngine::glyphIndex(uint ucs4) const
         str[len++] = QChar(ucs4);
     }
 
-    CGGlyph glyphIndices[2];
-
+    CGGlyph glyphIndices[2] = {};
     CTFontGetGlyphsForCharacters(ctfont, (const UniChar *)str, glyphIndices, len);
 
     return glyphIndices[0];
@@ -355,7 +353,7 @@ int QCoreTextFontEngine::stringToCMap(const QChar *str, int len, QGlyphLayout *g
         return -1;
     }
 
-    QVarLengthArray<CGGlyph> cgGlyphs(len);
+    QVarLengthArray<CGGlyph> cgGlyphs(len, 0);
     CTFontGetGlyphsForCharacters(ctfont, (const UniChar*)str, cgGlyphs.data(), len);
 
     int glyph_pos = 0;

@@ -67,14 +67,21 @@ public:
     virtual QNapi::Object appLaunchWant() = 0;
     virtual std::optional<QNapi::Object> optAppLaunchParam() = 0;
 
+    // a registered module, or an unknown one loaded with napi_load_module() and memoized; empty if that load fails
+    virtual std::optional<QNapi::Object> tryGetModule(const std::string &moduleName) = 0;
+
+    template<typename T>
+    std::enable_if_t<std::is_default_constructible<T>::value, T> &getAttachedObjectWithLazyCreate();
+
     virtual void startAppProcess(
         const std::string &processId, QNapi::Object requestWant,
         QNapi::Object optStartOptions, std::function<void(QOhosJsState &)> continueFunc) = 0;
 
     virtual void startNoUiChildProcess(const std::string &libraryName, const std::vector<std::string> &args) = 0;
 
-    virtual void addNewWantConsumer(
-        QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object> wantConsumer) = 0;
+    // wantConsumer's parameters: jsState, qAbility, want, launchParam
+    [[nodiscard]] virtual std::shared_ptr<void> registerNewWantConsumer(
+        QOhosConsumer<QOhosJsState &, QNapi::Object, QNapi::Object, QNapi::Object> wantConsumer) = 0;
 
     // requestsHandler's parameters: jsState, wantParams, resultConsumer
     virtual void setOnContinueRequestsHandler(
@@ -130,6 +137,8 @@ private:
     static OhosEnumInfo makeOhosEnumInfo();
 
     virtual std::tuple<QNapi::Object, std::string> extractModuleFromEvalExpr(const std::string &expr) = 0;
+    virtual void *getAttachedObjectWithLazyCreate(
+        const std::type_info &objectTypeInfo, QOhosSupplier<std::shared_ptr<void>> objectFactory) = 0;
     virtual QNapi::Number mapOhosEnumToJs(int enumValue, const std::type_info &enumTypeInfo, OhosEnumInfo (*ohosEnumInfoFactory)()) = 0;
     virtual std::optional<int> tryMapOhosEnumFromJs(QNapi::Number enumJsValue, const std::type_info &enumTypeInfo, OhosEnumInfo (*ohosEnumInfoFactory)()) = 0;
     virtual int mapOhosEnumFromJs(QNapi::Number enumJsValue, const std::type_info &enumTypeInfo, OhosEnumInfo (*ohosEnumInfoFactory)()) = 0;
@@ -143,9 +152,16 @@ public:
     QOhosJsState &jsState() const;
 };
 
+struct QOhosJsErrorInfo
+{
+    std::optional<std::string> optName;
+    std::optional<std::string> optMessage;
+    std::optional<std::int64_t> optCode;
+};
+
 namespace QOhosJsThreadGateway {
 
-Q_CORE_EXPORT void invoke(std::function<void(QOhosJsState &)> task);
+Q_CORE_EXPORT void invoke(std::function<void(QOhosJsState &)> &&task);
 
 Q_CORE_EXPORT void invokeAndWaitForContinue(
     std::function<void(QOhosJsState &, QOhosTaskPromise<>)> &&task,
@@ -164,11 +180,6 @@ T evalWithPromise(
     std::function<void(QOhosJsState &, QOhosTaskPromise<T>)> evalFunc,
     std::string callerContextName = {});
 
-// Backward-compatible alias for evalWithPromise(); kept so existing callers
-// passing a result consumer keep compiling.
-template<typename T>
-T evalWithConsumer(std::function<void(QOhosJsState &, std::function<void(T)>)> evalFunc);
-
 }
 
 class Q_CORE_EXPORT QOhosJsThreadOps
@@ -178,7 +189,7 @@ public:
 
     virtual QOhosJsState &jsState() = 0;
 
-    virtual void invoke(std::function<void(QOhosJsState &)> task) = 0;
+    virtual void invoke(std::function<void(QOhosJsState &)> &&task) = 0;
     virtual void invokeAndWaitForContinue(
         std::function<void(QOhosJsState &, QOhosTaskPromise<>)> &&task,
         std::string callerContextName) = 0;
@@ -212,7 +223,7 @@ public:
     // it may be called only inside Qt thread that created the reference
     QPointer<QObject> data() const;
 
-    void visitInQtThreadIfAlive(std::function<void(QObject &)> visitFunc) const;
+    void visitInQtThreadIfAlive(std::function<void(QObject &)> &&visitFunc) const;
 
 private:
     struct QObjectRef
@@ -251,7 +262,7 @@ public:
     // it may be called only inside Qt thread that created the reference
     QPointer<T> data() const;
 
-    void visitInQtThreadIfAlive(std::function<void(T &)> visitFunc) const;
+    void visitInQtThreadIfAlive(std::function<void(T &)> &&visitFunc) const;
 
 private:
     QObjectThreadSafeRef m_ref;
@@ -289,14 +300,21 @@ Q_CORE_EXPORT void initQtThreadState();
 template<typename T>
 std::shared_ptr<T> makeProxyWithJsThreadDeleter(std::shared_ptr<T> &&baseSharedPtr);
 
+// as makeProxyWithJsThreadDeleter(), but the release is posted to the JS thread instead of awaited
+template<typename T>
+std::shared_ptr<T> makeProxyWithAsyncJsThreadDeleter(std::shared_ptr<T> &&baseSharedPtr);
+
 // invokes the task inside the Qt thread, can be called from any thread at any time
-Q_CORE_EXPORT void invokeInQtThread(std::function<void()> task);
+Q_CORE_EXPORT void invokeInQtThread(std::function<void()> &&task);
 
 Q_CORE_EXPORT QtState &getQtState();
 
 // logs error message with supplied prefix and error details extracted from
 // JS error object passed as an argument via CallbackInfo
 Q_CORE_EXPORT void logJsCallbackError(const QOhosCallbackInfo &cbInfo, const char *errorMessagePrefix);
+
+// reads the string name and message and the integer code (a number or an integer string) of a JS error, where present
+Q_CORE_EXPORT QOhosJsErrorInfo tryExtractErrorInfoFromJsError(QNapi::Value jsErrorOrEmpty);
 
 // Creates JS callback that expects JS error object as a JS argument
 // and logs details of the error. The logged message includes provided
@@ -345,11 +363,12 @@ QPointer<T> QThreadSafeRef<T>::data() const
 }
 
 template<typename T>
-void QThreadSafeRef<T>::visitInQtThreadIfAlive(std::function<void(T &)> visitFunc) const
+void QThreadSafeRef<T>::visitInQtThreadIfAlive(std::function<void(T &)> &&visitFunc) const
 {
     QObjectThreadSafeRef::visitInQtThreadIfAlive(
-        [visitFunc = std::move(visitFunc)](QObject &obj) {
-            visitFunc(static_cast<T &>(obj));
+        [sharedVisitFunc = takeFunctionToSharedPtr(visitFunc)](QObject &obj) {
+            const auto takenVisitFunc = std::exchange(*sharedVisitFunc, nullptr);
+            takenVisitFunc(static_cast<T &>(obj));
         });
 }
 
@@ -365,6 +384,20 @@ std::shared_ptr<T> makeProxyWithJsThreadDeleter(std::shared_ptr<T> &&baseSharedP
                     baseSharedPtr.reset();
                 },
                 Q_FUNC_INFO);
+        });
+}
+
+template<typename T>
+std::shared_ptr<T> makeProxyWithAsyncJsThreadDeleter(std::shared_ptr<T> &&baseSharedPtr)
+{
+    auto *baseRawPtr = baseSharedPtr.get();
+    return std::shared_ptr<T>(
+        baseRawPtr,
+        [baseSharedPtr = std::move(baseSharedPtr)](T *) mutable {
+            QOhosJsThreadGateway::invoke(
+                [baseSharedPtr = std::move(baseSharedPtr)](QOhosJsState &) mutable {
+                    baseSharedPtr.reset();
+                });
         });
 }
 
@@ -396,6 +429,14 @@ inline QNapi::Promise QOhosJsState::evalToPromiseOrRejectOnThrow(
     std::tie(module, subExpr) = extractModuleFromEvalExpr(expr);
 
     return module.evalToPromiseOrRejectOnThrow(subExpr, exprArgs);
+}
+
+template<typename T>
+std::enable_if_t<std::is_default_constructible<T>::value, T> &QOhosJsState::getAttachedObjectWithLazyCreate()
+{
+    auto *objectPtr = reinterpret_cast<T *>(
+        getAttachedObjectWithLazyCreate(typeid(T), &std::make_shared<T>));
+    return *objectPtr;
 }
 
 template<typename Enum>
@@ -487,15 +528,6 @@ T QOhosJsThreadGateway::evalWithPromise(
         callerContextName);
 
     return std::move(*result);
-}
-
-template<typename T>
-T QOhosJsThreadGateway::evalWithConsumer(std::function<void(QOhosJsState &, std::function<void(T)>)> evalFunc)
-{
-    return evalWithPromise<T>(
-        [evalFunc = std::move(evalFunc)](QOhosJsState &jsState, QOhosTaskPromise<T> resultPromise) {
-            evalFunc(jsState, std::move(resultPromise));
-        });
 }
 
 QT_END_NAMESPACE

@@ -4,11 +4,15 @@
 #ifndef QOHOSVIEW_H
 #define QOHOSVIEW_H
 
+#include <QtCore/private/qohoscommon_p.h>
 #include <QtCore/qflags.h>
 #include <QtCore/qglobal.h>
+#include <QtCore/qharmonyjsobjectref.h>
 #include <QtCore/qmimedata.h>
 #include <QtCore/qobject.h>
 #include <QtCore/qpoint.h>
+#include <QtCore/qpointer.h>
+#include <QtCore/qsharedpointer.h>
 #include <QtCore/qsize.h>
 #include <QtCore/qstring.h>
 #include <QtGui/qimage.h>
@@ -18,7 +22,6 @@
 #include <qohosdisplayinfo.h>
 #include <qohosforeignwindow.h>
 #include <qohosplatformwindow.h>
-#include <qohosplugincore.h>
 #include <qohosruntimedevicetypeandmode.h>
 #include <qohossettings.h>
 #include <qohoswindowproperty.h>
@@ -147,6 +150,8 @@ public:
 
     QWindow *ownerWindow() const;
     QOhosSurface *surfaceOrNull() const;
+    QHarmonyJsObjectRef abilityObjectRef() const;
+    QHarmonyJsObjectRef jsWindowObjectRef() const;
 
     ViewGeometry viewGeometry() const;
     QMargins avoidAreaMargins(QOhosWindowProxy::AvoidAreaType type) const;
@@ -277,6 +282,9 @@ private:
     std::shared_ptr<QOhosWindowProxy> tryCreateWindowProxyIfNeeded(ViewType viewType, QWindow *optLogicalParent);
 
     bool isWindowTransparencyRequested() const;
+
+    bool isFixedSizeStateEnabled() const;
+    bool isMaximizeRequestSupportedOrLogWarning() const;
 
     QOhosPropertiesProvider m_windowPropertiesProvider;
     QPointer<QWindow> m_ownerWindow;

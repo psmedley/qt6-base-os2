@@ -18,6 +18,7 @@ qt_internal_add_plugin(QOhosPlatformIntegrationPlugin
         qarkui/qembeddedwindownode.cpp qarkui/qembeddedwindownode.h
         qarkui/qnativenodeapi.cpp qarkui/qnativenodeapi.h
         qarkui/qohosdragaction.cpp qarkui/qohosdragaction.h
+        qarkui/qohosdrageventcshim.c qarkui/qohosdrageventcshim.h
         qarkui/qqtembeddedwindownode.cpp qarkui/qqtembeddedwindownode.h
         qarkui/qxcomponentregistry.cpp qarkui/qxcomponentregistry.h
         qarkui/vsync.cpp qarkui/vsync.h
@@ -33,7 +34,6 @@ qt_internal_add_plugin(QOhosPlatformIntegrationPlugin
         qohosdeviceinfo.cpp qohosdeviceinfo_p.h
         qohosdisplayinfo.cpp qohosdisplayinfo.h
         qohoseglplatformcontext.cpp qohoseglplatformcontext.h
-        qohosenums.h
         qohoseventdispatcher.cpp qohoseventdispatcher.h
         qohosfloatingwindow.cpp qohosfloatingwindow.h
         qohosforeignwindow.cpp qohosforeignwindow.h
@@ -43,8 +43,8 @@ qt_internal_add_plugin(QOhosPlatformIntegrationPlugin
         qohosinputmethodproxy.cpp qohosinputmethodproxy.h
         qohosinputmethodeventhandler.cpp qohosinputmethodeventhandler.h
         qohosinternalwindowid.cpp qohosinternalwindowid_p.h
-        qohosjsenv_p.h
         qohosjsmain.cpp qohosjsmain.h
+        qohosjsscopedataowner.h
         qohosjsutils.cpp qohosjsutils.h
         qohoskeyevent.cpp qohoskeyevent.h
         qohoskeyeventconverthelpers.cpp qohoskeyeventconverthelpers.h
@@ -71,6 +71,7 @@ qt_internal_add_plugin(QOhosPlatformIntegrationPlugin
         qohosplatformwindow.cpp qohosplatformwindow.h
         qohosplugincore.cpp qohosplugincore.h
         qohosqabilityinstancesmanager.cpp qohosqabilityinstancesmanager.h
+        qohosqpaenums.h
         qohosqpafunctionsimpl.cpp qohosqpafunctions_p.h
         qohosruntimedevicetypeandmode.cpp qohosruntimedevicetypeandmode.h
         qohosscreenmanager.cpp qohosscreenmanager.h
@@ -91,7 +92,6 @@ qt_internal_add_plugin(QOhosPlatformIntegrationPlugin
         render/qohosbatchingrequestshandler.h
         render/qohosegl.cpp render/qohosegl.h
         render/qohosdrageventutils.cpp render/qohosdrageventutils.h
-        render/qohoshovereventsgenerator.cpp render/qohoshovereventsgenerator.h
         render/qohosjswindowregistry.cpp render/qohosjswindowregistry.h
         render/qohosnativeaxiseventhandler.cpp render/qohosnativeaxiseventhandler.h
         render/qohosnativedrageventshandler.cpp render/qohosnativedrageventshandler.h
@@ -111,7 +111,7 @@ qt_internal_add_plugin(QOhosPlatformIntegrationPlugin
         NODE_ADDON_API_ENABLE_TYPE_CHECK_ON_AS
         NAPI_CPP_EXCEPTIONS
         QT_NO_CAST_FROM_ASCII
-        QT_NO_DYNAMIC_CAST
+        QT_NO_CAST_TO_ASCII
     LIBRARIES
         NodeAddonApi::NodeAddonApi
         Qt::Core

@@ -122,11 +122,19 @@ inline void drawPixel(QCosmeticStroker *stroker, int x, int y, int coverage)
     if (x < cl.x() || x > cl.right() || y < cl.y() || y > cl.bottom())
         return;
 
-    if (stroker->current_span > 0) {
-        const int lastx = stroker->spans[stroker->current_span-1].x + stroker->spans[stroker->current_span-1].len ;
-        const int lasty = stroker->spans[stroker->current_span-1].y;
+    const int cov = coverage * stroker->opacity >> 8;
 
-        if (stroker->current_span == QCosmeticStroker::NSPANS || y < lasty || (y == lasty && x < lastx)) {
+    if (stroker->current_span > 0) {
+        QT_FT_Span &last = stroker->spans[stroker->current_span - 1];
+        const int lastx = last.x + last.len;
+
+        // Extend the previous span instead of emitting one span per pixel
+        if (y == last.y && x == lastx && cov == last.coverage) {
+            ++last.len;
+            return;
+        }
+
+        if (stroker->current_span == QCosmeticStroker::NSPANS || y < last.y || (y == last.y && x < lastx)) {
             stroker->blend(stroker->current_span, stroker->spans, &stroker->state->penData);
             stroker->current_span = 0;
         }
@@ -135,7 +143,7 @@ inline void drawPixel(QCosmeticStroker *stroker, int x, int y, int coverage)
     stroker->spans[stroker->current_span].x = x;
     stroker->spans[stroker->current_span].len = 1;
     stroker->spans[stroker->current_span].y = y;
-    stroker->spans[stroker->current_span].coverage = coverage*stroker->opacity >> 8;
+    stroker->spans[stroker->current_span].coverage = cov;
     ++stroker->current_span;
 }
 
@@ -146,7 +154,7 @@ inline void drawPixelARGB32(QCosmeticStroker *stroker, int x, int y, int coverag
         return;
 
     int offset = x + stroker->ppl*y;
-    uint c = BYTE_MUL(stroker->color, coverage);
+    uint c = BYTE_MUL(stroker->color, coverage * stroker->opacity >> 8);
     stroker->pixels[offset] = sourceOver(stroker->pixels[offset], c);
 }
 
@@ -208,8 +216,9 @@ static StrokeLine strokeLine(int strokeSelection)
 void QCosmeticStroker::setup()
 {
     blend = state->penData.blend;
-    if (state->clip && state->clip->enabled && state->clip->hasRectClip && !state->clip->clipRect.isEmpty()) {
-        clip &= state->clip->clipRect;
+    const QClipData *effectiveClip = state->penData.clip;
+    if (effectiveClip && effectiveClip->hasRectClip && !effectiveClip->clipRect.isEmpty()) {
+        clip &= effectiveClip->clipRect;
         blend = state->penData.unclipped_blend;
     }
 
@@ -264,7 +273,9 @@ void QCosmeticStroker::setup()
     drawCaps = state->lastPen.capStyle() != Qt::FlatCap;
 
     if (strokeSelection & FastDraw) {
-        color = multiplyAlpha256(state->penData.solidColor.rgba64(), opacity).toArgb32();
+        // AA/drawPixelARGB32() does the opacity mul itself, for drawPixelARGB32Opaque() do it here:
+        const uint solid = state->penData.solidColor.rgba();
+        color = (strokeSelection & AntiAliased) ? solid : BYTE_MUL(solid, 255 * opacity >> 8);
         QRasterBuffer *buffer = state->penData.rasterBuffer;
         pixels = reinterpret_cast<uint *>(buffer->buffer());
         ppl = buffer->stride<quint32>();

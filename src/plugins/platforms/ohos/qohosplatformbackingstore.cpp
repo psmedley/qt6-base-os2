@@ -10,6 +10,7 @@
 #include <qarkui/vsync.h>
 #include <qohosutils.h>
 #include <render/qohosview.h>
+#include <QtCore/private/qcore_ohos_p.h>
 #include <QtCore/private/qohoslogger_p.h>
 #include <QtCore/qendian.h>
 #include <algorithm>
@@ -113,8 +114,8 @@ std::function<void()> makeVSyncFrameRequestFunc(
     QOhosConsumer<QWindow *> qtThreadFlushFunc)
 {
     auto sharedQtThreadFlushFunc = QtOhos::moveToSharedPtr(std::move(qtThreadFlushFunc));
-    return QtOhos::evalInJsThread(
-        [&](QtOhos::JsState &) {
+    return QOhosJsThreadGateway::eval(
+        [&](QOhosJsState &) {
             auto sharedFrameRequestFunc = QtOhos::makeProxyWithJsThreadDeleter(
                 QtOhos::moveToSharedPtr(
                     QArkUi::makeVSyncFrameRequester(
@@ -242,11 +243,11 @@ std::optional<QRegion> QOhosPlatformBackingStore::BufferRegionHandler::mergeRegi
 {
     const auto it = m_buffersToFlushSequenceIds.find(bufferHandle);
     if (it == m_buffersToFlushSequenceIds.end())
-        return {};
+        return std::nullopt;
 
     std::uint64_t numberOfRegions = m_flushSequenceId - it->second;
     if (numberOfRegions > m_bufferQueueSize)
-        return {};
+        return std::nullopt;
 
     for (auto it = m_lastFlushedRegions.cend() - numberOfRegions; it != m_lastFlushedRegions.cend(); ++it)
         region = region.united(*it);

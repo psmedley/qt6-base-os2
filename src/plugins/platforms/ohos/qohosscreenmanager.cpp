@@ -1,6 +1,7 @@
 // Copyright (C) 2025 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
+#include <QtCore/private/qcore_ohos_p.h>
 #include <qohosscreenmanager.h>
 #include <cstdint>
 #include <memory>
@@ -17,22 +18,21 @@ QOhosScreenManager::QOhosScreenManager()
     auto selfRef = QtOhos::QThreadSafeRef<QOhosScreenManager>(this);
 
     std::vector<QOhosDisplayInfo> registeredDisplays;
-    QtOhos::runInJsThreadAndWait([&](QtOhos::JsState &jsState) {
-        m_jsScopeData = QtOhos::makeProxyWithJsThreadDeleter(
-            QArkUi::QOhosDisplayManager::create(
-                jsState, QArkUi::QOhosDisplayManager::CreateInfo{
-                    .displaysUpdatedCb = [selfRef](QtOhos::JsState &, std::vector<QOhosDisplayInfo> displayInfos) {
-                        selfRef.visitInQtThreadIfAlive([displayInfos = std::move(displayInfos)](QOhosScreenManager &self) {
-                            self.rebuildScreenList(displayInfos);
-                        });
-                    },
-                    .displayAvailableAreaChangedCb = [selfRef](QtOhos::JsState &, JsDisplayId displayId, QRectF availableArea) {
-                        selfRef.visitInQtThreadIfAlive([displayId, availableArea](QOhosScreenManager &self) {
-                            self.handleDisplayAvailableAreaChanged(displayId, availableArea);
-                        });
-                    },
-                }));
-        registeredDisplays = m_jsScopeData->getRegisteredDisplayInfos();
+    QOhosJsThreadGateway::runAndWait([&](QOhosJsState &jsState) {
+        m_jsScopeData->displayManager = QArkUi::QOhosDisplayManager::create(
+            jsState, QArkUi::QOhosDisplayManager::CreateInfo{
+                .displaysUpdatedCb = [selfRef](QOhosJsState &, std::vector<QOhosDisplayInfo> displayInfos) {
+                    selfRef.visitInQtThreadIfAlive([displayInfos = std::move(displayInfos)](QOhosScreenManager &self) {
+                        self.rebuildScreenList(displayInfos);
+                    });
+                },
+                .displayAvailableAreaChangedCb = [selfRef](QOhosJsState &, JsDisplayId displayId, QRectF availableArea) {
+                    selfRef.visitInQtThreadIfAlive([displayId, availableArea](QOhosScreenManager &self) {
+                        self.handleDisplayAvailableAreaChanged(displayId, availableArea);
+                    });
+                },
+            });
+        registeredDisplays = m_jsScopeData->displayManager->getRegisteredDisplayInfos();
     },
     Q_FUNC_INFO);
 

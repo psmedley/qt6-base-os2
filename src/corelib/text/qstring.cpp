@@ -45,9 +45,11 @@
 #include "qstringmatcher.cpp"
 #include "qstringiterator_p.h"
 #include "qstringalgorithms_p.h"
+#include <QtCore/private/qnumeric_p.h>
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 
 #ifdef Q_OS_WIN
 #  include <qt_windows.h>
@@ -2650,6 +2652,8 @@ static bool needsReallocate(const QString &str, qsizetype newSize)
     If \a size is less than the current size, characters beyond position
     \a size are excluded from the string.
 
+    If \a size is negative, it is equivalent to passing zero.
+
     \note While resize() will grow the capacity if needed, it never shrinks
     capacity. To shed excess capacity, use squeeze().
 
@@ -2663,8 +2667,6 @@ static bool needsReallocate(const QString &str, qsizetype newSize)
     If you want to expand the string so that it reaches a certain
     width and fill the new positions with a particular character, use
     the leftJustified() function:
-
-    If \a size is negative, it is equivalent to passing zero.
 
     \snippet qstring/main.cpp 47
 
@@ -3030,8 +3032,7 @@ static void insert_helper(QString &str, qsizetype i, const T &toInsert)
 */
 QString &QString::insert(qsizetype i, QLatin1StringView str)
 {
-    const char *s = str.latin1();
-    if (i < 0 || !s || !(*s))
+    if (i < 0 || str.isEmpty())
         return *this;
 
     insert_helper(*this, i, str);
@@ -3428,8 +3429,9 @@ QString &QString::assign(QAnyStringView s)
 #ifndef QT_BOOTSTRAPPED
 QString &QString::assign_helper(const char32_t *data, qsizetype len)
 {
+    Q_ASSERT(len >= 0);
     // worst case: each char32_t requires a surrogate pair, so
-    const auto requiredCapacity = len * 2;
+    const auto requiredCapacity = len * 2; // cannot overflow: bounded by memory for [data, len)
     if (requiredCapacity <= capacity() && isDetached()) {
         const auto offset = d.freeSpaceAtBegin();
         if (offset)
@@ -5637,11 +5639,15 @@ QByteArray QString::toLatin1_helper_inplace(QString &s)
 */
 QByteArray QtPrivate::convertToUtf8(QLatin1StringView string)
 {
+    QByteArray ba;
     if (Q_UNLIKELY(string.isNull()))
-        return QByteArray();
+        return ba;
 
     // create a QByteArray with the worst case scenario size
-    QByteArray ba(string.size() * 2, Qt::Uninitialized);
+    qsizetype required;
+    if (qMulOverflow<2>(string.size(), &required))
+        required = (std::numeric_limits<qsizetype>::max)(); // will cause resize to fail
+    ba.resizeForOverwrite(required);
     const qsizetype sz = QUtf8::convertFromLatin1(ba.data(), string) - ba.data();
     ba.truncate(sz);
 
@@ -6320,7 +6326,9 @@ void QString::truncate(qsizetype pos)
 */
 void QString::chop(qsizetype n)
 {
-    if (n > 0)
+    if (n > size())
+        resize(0);      // can't remove more than size() characters
+    else if (n > 0)
         resize(d.size - n);
 }
 
@@ -7058,23 +7066,7 @@ QString QString::nullTerminated() &&
 
 QString QString::leftJustified(qsizetype width, QChar fill, bool truncate) const
 {
-    QString result;
-    qsizetype len = size();
-    qsizetype padlen = width - len;
-    if (padlen > 0) {
-        result.resize(len+padlen);
-        if (len)
-            memcpy(result.d.data(), d.data(), sizeof(QChar)*len);
-        QChar *uc = (QChar*)result.d.data() + len;
-        while (padlen--)
-           * uc++ = fill;
-    } else {
-        if (truncate)
-            result = left(width);
-        else
-            result = *this;
-    }
-    return result;
+    return QStringAlgorithms<QString>::aligned(*this, width, fill, Qt::AlignLeft, truncate);
 }
 
 /*!
@@ -7097,23 +7089,7 @@ QString QString::leftJustified(qsizetype width, QChar fill, bool truncate) const
 
 QString QString::rightJustified(qsizetype width, QChar fill, bool truncate) const
 {
-    QString result;
-    qsizetype len = size();
-    qsizetype padlen = width - len;
-    if (padlen > 0) {
-        result.resize(len+padlen);
-        QChar *uc = (QChar*)result.d.data();
-        while (padlen--)
-           * uc++ = fill;
-        if (len)
-          memcpy(static_cast<void *>(uc), static_cast<const void *>(d.data()), sizeof(QChar)*len);
-    } else {
-        if (truncate)
-            result = left(width);
-        else
-            result = *this;
-    }
-    return result;
+    return QStringAlgorithms<QString>::aligned(*this, width, fill, Qt::AlignRight, truncate);
 }
 
 /*!
@@ -7315,14 +7291,6 @@ QString QString::asprintf(const char *cformat, ...)
     return s;
 }
 
-static void append_utf8(QString &qs, const char *cs, qsizetype len)
-{
-    const qsizetype oldSize = qs.size();
-    qs.resize(oldSize + len);
-    const QChar *newEnd = QUtf8::convertToUnicode(qs.data() + oldSize, QByteArrayView(cs, len));
-    qs.resize(newEnd - qs.constData());
-}
-
 static uint parse_flag_characters(const char * &c) noexcept
 {
     uint flags = QLocaleData::ZeroPadExponent;
@@ -7417,7 +7385,7 @@ QString QString::vasprintf(const char *cformat, va_list ap)
         const char *cb = c;
         while (*c != '\0' && *c != '%')
             c++;
-        append_utf8(result, cb, qsizetype(c - cb));
+        result.append(QUtf8StringView{cb, c - cb});
 
         if (*c == '\0')
             break;
@@ -7498,7 +7466,7 @@ QString QString::vasprintf(const char *cformat, va_list ap)
                     case lm_h: i = va_arg(ap, int); break;
                     case lm_l: i = va_arg(ap, long int); break;
                     case lm_ll: i = va_arg(ap, qint64); break;
-                    case lm_j: i = va_arg(ap, long int); break;
+                    case lm_j: i = qint64{va_arg(ap, intmax_t)}; break;
 
                     /* ptrdiff_t actually, but it should be the same for us */
                     case lm_z: i = va_arg(ap, qsizetype); break;
@@ -7520,6 +7488,7 @@ QString QString::vasprintf(const char *cformat, va_list ap)
                     case lm_h: u = va_arg(ap, uint); break;
                     case lm_l: u = va_arg(ap, ulong); break;
                     case lm_ll: u = va_arg(ap, quint64); break;
+                    case lm_j: u = quint64{va_arg(ap, uintmax_t)}; break;
                     case lm_t: u = va_arg(ap, size_t); break;
                     case lm_z: u = va_arg(ap, size_t); break;
                     default: u = 0; break;
@@ -7605,37 +7574,30 @@ QString QString::vasprintf(const char *cformat, va_list ap)
                 ++c;
                 break;
             }
-            case 'n':
+            case 'n': {
+                const auto lenSoFar = result.size();
                 switch (length_mod) {
-                    case lm_hh: {
-                        signed char *n = va_arg(ap, signed char*);
-                        *n = result.size();
-                        break;
-                    }
-                    case lm_h: {
-                        short int *n = va_arg(ap, short int*);
-                        *n = result.size();
-                            break;
-                    }
-                    case lm_l: {
-                        long int *n = va_arg(ap, long int*);
-                        *n = result.size();
-                        break;
-                    }
-                    case lm_ll: {
-                        qint64 *n = va_arg(ap, qint64*);
-                        *n = result.size();
-                        break;
-                    }
-                    default: {
-                        int *n = va_arg(ap, int*);
-                        *n = int(result.size());
-                        break;
-                    }
+                #define CASE(mod, type) case lm_##mod: \
+                    *va_arg(ap, type*) = static_cast<type>(lenSoFar); \
+                    break \
+                    /* end */
+                CASE(hh, signed char);
+                CASE(h, short);
+                CASE(l, long);
+                CASE(ll, qint64);
+                CASE(none, int);
+                CASE(j, std::intmax_t);
+                CASE(z, std::make_signed_t<size_t>);
+                CASE(t, std::ptrdiff_t);
+                #undef CASE
+                case lm_L:
+                    // only defined for floating-point, but consume pointer to not get out of sync:
+                    (void)va_arg(ap, void*);
+                    qWarning("QString::asprintf(): L modifier is invalid for %%n!");
                 }
                 ++c;
                 break;
-
+            }
             default: // bad escape, treat as non-escape text
                 for (const char *cc = escape_start; cc != c; ++cc)
                     result.append(QLatin1Char(*cc));
@@ -8429,7 +8391,12 @@ QString QString::repeated(qsizetype times) const
         return QString();
     }
 
-    const qsizetype resultSize = times * d.size;
+    const qsizetype resultSize = [&] {
+        auto r = times;
+        if (mul_overflow(r, d.size, &r))
+            qBadAlloc();
+        return r;
+    }();
 
     QString result;
     result.reserve(resultSize);
@@ -8671,10 +8638,19 @@ static QString replaceArgEscapes(QStringView s, const ArgEscapeData &d, qsizetyp
 {
     // Negative field-width for right-padding, positive for left-padding:
     const qsizetype abs_field_width = qAbs(field_width);
-    const qsizetype result_len =
-            s.size() - d.escape_len
-            + (d.occurrences - d.locale_occurrences) * qMax(abs_field_width, arg.size())
-            + d.locale_occurrences * qMax(abs_field_width, larg.size());
+    const qsizetype result_len = [&] {
+        using S = QString::size_type;
+        auto accu = s.size() - d.escape_len; // cannot overflow
+        const struct { S num, size; } summands[] = {
+            { d.occurrences - d.locale_occurrences, (std::max)(abs_field_width, arg.size()) },
+            { d.locale_occurrences, (std::max)(abs_field_width, larg.size()) },
+        };
+        for (auto e : summands) {
+            if (S tmp; mul_overflow(e.num, e.size, &tmp) || add_overflow(accu, tmp, &accu))
+                qBadAlloc();
+        }
+        return accu;
+    }();
 
     QString result(result_len, Qt::Uninitialized);
     QChar *rc = const_cast<QChar *>(result.unicode());
@@ -9155,7 +9131,8 @@ static qsizetype resolveStringRefsAndReturnTotalSize(ParseResult &parts, const A
                 }
             }
         }
-        totalSize += part.string.size();
+        if (add_overflow(totalSize, part.string.size(), &totalSize))
+            qBadAlloc();
     }
     return totalSize;
 }
@@ -9379,7 +9356,7 @@ std::string QString::toStdString() const
         char *last = QUtf8::convertFromUnicode(out, *this);
         return last - out;
     };
-    size_t maxSize = size() * 3;    // worst case for UTF-8
+    const size_t maxSize = size() * size_t{3}; // worst case for UTF-8 (does _not_ overflow!)
 #ifdef __cpp_lib_string_resize_and_overwrite
     // C++23
     result.resize_and_overwrite(maxSize, writeToBuffer);
@@ -9535,6 +9512,11 @@ QDataStream &operator>>(QDataStream &in, QString &str)
         str = QString::fromLatin1(l);
     } else {
         qint64 size = QDataStream::readQSizeType(in);
+        if (in.status() != QDataStream::Ok) {
+            // read error -> null QString
+            str = QString();
+            return in;
+        }
         qsizetype bytes = size;
         if (size != bytes || size < -1) {
             str.clear();
@@ -10118,8 +10100,7 @@ QString QString::toHtmlEscaped() const
     if (pos == std::u16string_view::npos)
         return *this;
     QString rich;
-    const qsizetype len = size();
-    rich.reserve(qsizetype(len * 1.1));
+    rich.reserve(qsizetype(size() * 1.1)); // cannot overflow (sizeof(value_type) == 2)!
     rich += qToStringViewIgnoringNull(*this).first(pos);
     for (auto ch : qToStringViewIgnoringNull(*this).sliced(pos)) {
         if (ch == u'<')

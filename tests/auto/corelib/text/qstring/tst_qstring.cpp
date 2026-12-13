@@ -546,6 +546,7 @@ private slots:
 
     void insert_special_cases();
 
+    void assign_data();
     void assign();
     void assign_shared();
     void assign_uses_prepend_buffer();
@@ -588,6 +589,7 @@ private slots:
     void chop();
 
     void constructor();
+    void constructorTooLarge();
 #if !defined(QT_RESTRICTED_CAST_FROM_ASCII) && !defined(QT_NO_CAST_FROM_ASCII)
     void constructorQByteArray_data();
     void constructorQByteArray();
@@ -625,6 +627,7 @@ private slots:
     void toUcs4();
     void arg();
     void arg_negative_tests();
+    void arg_overflow();
     void number();
     void number_double_data();
     void number_double();
@@ -1426,6 +1429,15 @@ void tst_QString::constructor()
     QVERIFY(empty.isEmpty());
 }
 
+void tst_QString::constructorTooLarge()
+{
+    // The (final) allocation size doesn't fit qsizetype, so allocation fails
+    // deterministically, without calling malloc():
+    constexpr auto tooLarge = QString::maxSize() + 1;
+    QVERIFY_THROWS_EXCEPTION(std::bad_alloc, QString s(tooLarge, u'x'));
+    QVERIFY_THROWS_EXCEPTION(std::bad_alloc, QString s(tooLarge, Qt::Uninitialized));
+}
+
 #if !defined(QT_RESTRICTED_CAST_FROM_ASCII) && !defined(QT_NO_CAST_FROM_ASCII)
 void tst_QString::constructorQByteArray_data()
 {
@@ -1669,6 +1681,21 @@ void tst_QString::asprintf()
         QCOMPARE(QString::asprintf("%td", -sbig), QString::fromLatin1("-4294967296"));
     }
 
+    {
+        const intmax_t big = (intmax_t{1} << (24 + sizeof(intmax_t))) + 42; // doesn't fit into a 32-bit long
+        QCOMPARE(QString::asprintf("%jd",     big),       "4294967338"_L1);
+        QCOMPARE(QString::asprintf("%jd %d",  big, 7),    "4294967338 7"_L1);
+        QCOMPARE(QString::asprintf("%jd %jd", big, -big), "4294967338 -4294967338"_L1);
+    }
+
+    {
+        // A value too big to fit into a 32-bit long:
+        const uintmax_t big = (uintmax_t{1} << (24 + sizeof(uintmax_t))) + 42;
+        QCOMPARE(QString::asprintf("%jx",     big),        "10000002a"_L1);
+        QCOMPARE(QString::asprintf("%ju %d",  big, 7),     "4294967338 7"_L1);
+        QCOMPARE(QString::asprintf("%jo %jX", big, ~big),  "40000000052 FFFFFFFEFFFFFFD5"_L1);
+    }
+
     int i = 6;
     long l = -2;
     float f = 4.023f;
@@ -1721,6 +1748,36 @@ QT_WARNING_POP
         QCOMPARE(QString::asprintf("%zu%s", s, "foo"), QString::fromLatin1("6foo"));
         QCOMPARE(QString::asprintf("%zu %s\n", s, "foo"), QString::fromLatin1("6 foo\n"));
     }
+
+    {
+        // check that h and hh narrow before formatting
+        int n = 0x1234'89ab;
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hhd", n), "-85"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hhi", n), "-85"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hhu", n), "171"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hho", n), "253"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hhx", n), "ab"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hhX", n), "AB"_L1);
+
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hd", n), "-30293"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hi", n), "-30293"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hu", n), "35243"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%ho", n), "104653"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hx", n), "89ab"_L1);
+        QEXPECT_FAIL("", "QTBUG-150333", Continue);
+        QCOMPARE(QString::asprintf("%hX", n), "89AB"_L1);
+    }
 }
 
 void tst_QString::asprintfS()
@@ -1742,12 +1799,30 @@ void tst_QString::asprintfS()
 QT_WARNING_PUSH
 // Android clang emits warning: '%n' specifier not supported on this platform
 QT_WARNING_DISABLE_CLANG("-Wformat")
-    int n1;
-    QCOMPARE(QString::asprintf("%s%n%s", "hello", &n1, "goodbye"), u"hellogoodbye");
-    QCOMPARE(n1, 5);
-    qlonglong n2;
-    QCOMPARE(QString::asprintf("%s%s%lln%s", "foo", "bar", &n2, "whiz"), u"foobarwhiz");
-    QCOMPARE((int)n2, 6);
+#define CHECK(mod, type) do { \
+        type n = -1; \
+        QCOMPARE(QString::asprintf("%s%s%" #mod "n%s", "foo", "bar", &n, "whiz"), "foobarwhiz"_L1); \
+        QCOMPARE(n, 6); \
+    } while (false)
+    CHECK(hh, signed char);
+    CHECK(h, short);
+    CHECK(/* nothing */, int);
+    CHECK(l, long);
+    CHECK(ll, qlonglong);
+    CHECK(j, std::intmax_t);
+    CHECK(z, std::make_signed_t<size_t>);
+    CHECK(Z, std::make_signed_t<size_t>); // glibc/legacy synonym for z
+    CHECK(t, std::ptrdiff_t);
+#undef CHECK
+    { // %Ln: L is only defined for floating-point; must not write, but consume the argument
+        int n = 0x4242'4242;
+        QTest::ignoreMessage(QtWarningMsg, "QString::asprintf(): L modifier is invalid for %n!");
+        QT_WARNING_PUSH
+        QT_WARNING_DISABLE_GCC("-Wformat")
+        QCOMPARE(QString::asprintf("%s%Ln%s%d", "foo", &n, "bar", 7), u"foobar7");
+        QT_WARNING_POP
+        QCOMPARE(n, 0x4242'4242);
+    }
 QT_WARNING_POP
 
     { // %ls
@@ -3402,6 +3477,8 @@ void tst_QString::insert_special_cases()
         QCOMPARE(a.insert(3, static_cast<const char *>(0)), montreal);
 #endif
         QCOMPARE(a.insert(0, u"a"_s), "aMontreal"_L1);
+        QCOMPARE(a.insert(0, "\0"_L1), "\0aMontreal"_L1);
+        QCOMPARE(a.insert(0, u"\0"_s), "\0\0aMontreal"_L1);
     }
     {
         // Test when string is shared
@@ -3730,62 +3807,96 @@ void tst_QString::appendFromRawData()
     QCOMPARE_NE((void *)copy.constData(), (void *)str.constData());
 }
 
+void tst_QString::assign_data()
+{
+    QTest::addColumn<QString>("prototype");
+    QTest::newRow("null") << QString();
+    QTest::newRow("empty") << QString(u"");
+    QTest::newRow("regular") << QString::fromLatin1("A");
+
+    QString capacityReserved = "B"_L1;
+    capacityReserved.reserve(240);
+    QTest::newRow("capacity-preserved") << capacityReserved;
+
+    const QString rawempty = u""_s;
+    Q_ASSERT(!rawempty.data_ptr().isMutable());
+    QTest::newRow("raw-empty") << rawempty;
+
+    const QString raw = u"C"_s;
+    Q_ASSERT(!raw.data_ptr().isMutable());
+    QTest::newRow("raw-non-mepty") << raw;
+}
+
 void tst_QString::assign()
 {
+    QFETCH(const QString, prototype);
+    QString str;
+
     // QString &assign(QAnyStringView)
     {
-        QString str;
+        str = prototype;
         QCOMPARE(str.assign("data"), u"data");
         QCOMPARE(str.size(), 4);
+        str = prototype;
         QCOMPARE(str.assign(u8"data\0data"), u"data\0data");
         QCOMPARE(str.size(), 4);
+        str = prototype;
         QCOMPARE(str.assign(u"\0data\0data"), u"\0data\0data");
         QCOMPARE(str.size(), 0);
+        str = prototype;
         QCOMPARE(str.assign(QAnyStringView("data\0")), u"data\0");
         QCOMPARE(str.size(), 4);
+        str = prototype;
         QCOMPARE(str.assign(QStringView(u"(ノಠ益ಠ)ノ彡┻━┻\0")), u"(ノಠ益ಠ)ノ彡┻━┻\0");
         QCOMPARE(str.size(), 11);
+        str = prototype;
         QCOMPARE(str.assign(QUtf8StringView(u8"٩(⁎❛ᴗ❛⁎)۶")), u"٩(⁎❛ᴗ❛⁎)۶");
         QCOMPARE(str.size(), 9);
+        str = prototype;
         QCOMPARE(str.assign(QLatin1String("datadata")), u"datadata");
         QCOMPARE(str.size(), 8);
     }
     // QString &assign(qsizetype, char);
     {
-        QString str;
+        str = prototype;
         QCOMPARE(str.assign(3, u'è'), u"èèè");
         QCOMPARE(str.size(), 3);
+        str = prototype;
         QCOMPARE(str.assign(20, u'd').assign(2, u'ᴗ'), u"ᴗᴗ");
         QCOMPARE(str.size(), 2);
+        str = prototype;
         QCOMPARE(str.assign(0, u'x').assign(5, QLatin1Char('d')), u"ddddd");
         QCOMPARE(str.size(), 5);
+        str = prototype;
         QCOMPARE(str.assign(3, u'x'), u"xxx");
         QCOMPARE(str.size(), 3);
     }
     // QString &assign(InputIterator, InputIterator)
     {
-        // This needs to be on its own to ensure we call them on empty str
-        QString str;
-
         const char16_t c16[] = u"٩(⁎❛ᴗ❛⁎)۶ 🤷";
         std::u16string c16str(c16);
+        str = prototype;
         str.assign(c16str.begin(), c16str.begin());
+        QCOMPARE(str.size(), 0);
+
+        std::vector<QChar> qc16str(c16str.begin(), c16str.end());
+        str = prototype;
+        str.assign(qc16str.begin(), qc16str.begin());
         QCOMPARE(str.size(), 0);
     }
     {
 #ifndef QT_NO_CAST_FROM_ASCII
-        // This needs to be on its own to ensure we call them on empty str
-        QString str;
         const char c8[] = "a©☻🂤"; // [1, 2, 3, 4] bytes in utf-8 code points
         std::string c8str(c8);
+        str = prototype;
         str.assign(c8str.begin(), c8str.begin());
         QCOMPARE(str.size(), 0);
 #endif
     }
     {
         // Forward iterator versions
-        QString str;
         const QString tstr = QString::fromUtf8(u8"(ノಠ益ಠ)\0ノ彡┻━┻");
+        str = prototype;
         QCOMPARE(str.assign(tstr.begin(), tstr.end()), u"(ノಠ益ಠ)\0ノ彡┻━┻");
         QCOMPARE(str.size(), 6);
 
@@ -3796,10 +3907,12 @@ void tst_QString::assign()
 
 #ifndef QT_NO_CAST_FROM_ASCII
         const char c8[] = "a©☻🂤"; // [1, 2, 3, 4] bytes in utf-8 code points
+        str = prototype;
         str.assign(std::begin(c8), std::end(c8) - 1);
         QCOMPARE(str, c8);
 
         std::string c8str(c8);
+        str = prototype;
         str.assign(c8str.begin(), c8str.end());
         QCOMPARE(str, c8);
         QCOMPARE(str.capacity(), qsizetype(std::size(c8) - 1));
@@ -3810,26 +3923,31 @@ void tst_QString::assign()
         QCOMPARE_EQ(str.size(), 0);
 
         std::forward_list<char> fwd(std::begin(c8), std::end(c8) - 1);
+        str = prototype;
         str.assign(fwd.begin(), fwd.end());
         QCOMPARE(str, c8);
 #endif
 #ifdef __cpp_char8_t
         const char8_t c8t[] = u8"🂤🂤🂤🂤🂤🂤🂤🂤🂤🂤"; // 10 x 4 bytes in utf-8 code points
+        str = prototype;
         str.assign(std::begin(c8t), std::end(c8t) - 1);
         QCOMPARE(str, c8t);
         QCOMPARE(str.size(), 20);
 #endif
 #ifdef __cpp_lib_char8_t
         std::u8string c8tstr(c8t);
+        str = prototype;
         str.assign(c8tstr.begin(), c8tstr.end());
         QCOMPARE(str, c8t);
 #endif
 
         const char16_t c16[] = u"٩(⁎❛ᴗ❛⁎)۶ 🤷";
+        str = prototype;
         str.assign(std::begin(c16), std::end(c16) - 1);
         QCOMPARE(str, c16);
 
         std::u16string c16str(c16);
+        str = prototype;
         str.assign(c16str.begin(), c16str.end());
         QCOMPARE(str, c16);
 
@@ -3839,10 +3957,12 @@ void tst_QString::assign()
         QCOMPARE_EQ(str.size(), 0);
 
         const char32_t c32[] = U"٩(⁎❛ᴗ❛⁎)۶ 🤷";
+        str = prototype;
         str.assign(std::begin(c32), std::end(c32) - 1);
         QCOMPARE(str, c16);
 
         std::u32string c32str(c32);
+        str = prototype;
         str.assign(c32str.begin(), c32str.end());
         QCOMPARE(str, c16);
 
@@ -3852,21 +3972,29 @@ void tst_QString::assign()
         QCOMPARE_EQ(str.size(), 0);
 
         QVarLengthArray<QLatin1Char, 5> l1ch = {'F'_L1, 'G'_L1, 'H'_L1, 'I'_L1, 'J'_L1};
+        str = prototype;
         str.assign(l1ch.begin(), l1ch.end());
         QCOMPARE(str, u"FGHIJ");
+
         std::forward_list<QChar> qch = {u'G', u'H', u'I', u'J', u'K'};
+        str = prototype;
         str.assign(qch.begin(), qch.end());
         QCOMPARE(str, u"GHIJK");
+
         const QList<char16_t> qch16 = {u'X', u'H', u'I', u'J', u'K'}; // QList<T>::iterator need not be T*
+        str = prototype;
         str.assign(qch16.begin(), qch16.end());
         QCOMPARE(str, u"XHIJK");
+
 #if defined(Q_OS_WIN)
+        str = prototype;
         QVarLengthArray<wchar_t> wch = {L'A', L'B', L'C', L'D', L'E'};
         str.assign(wch.begin(), wch.end());
         QCOMPARE(str, u"ABCDE");
 #endif
         // Input iterator versions
         std::stringstream ss("50 51 52 53 54");
+        str = prototype;
         str.assign(std::istream_iterator<ushort>{ss}, std::istream_iterator<ushort>{});
         QCOMPARE(str, u"23456");
 
@@ -3891,6 +4019,7 @@ void tst_QString::assign()
         const char c8IllFormed[] = "a\xe0\x9f\x80""a";
         ss.clear();
         ss.str(c8IllFormed);
+        str = prototype;
         str.assign(std::istream_iterator<char>{ss}, std::istream_iterator<char>{});
         QEXPECT_FAIL("", "Iconsistent handling of ill-formed sequences, QTBUG-117051", Continue);
         QCOMPARE_EQ(str, QString(c8IllFormed));
@@ -3898,18 +4027,21 @@ void tst_QString::assign()
         const char c82[] = "ÌşṫһíᶊśꞧɨℼṩuDF49ïľι?";
         ss.clear();
         ss.str(c82);
+        str = prototype;
         str.assign(std::istream_iterator<char>{ss}, std::istream_iterator<char>{});
         QCOMPARE(str, c82);
 
         const char uc8[] = "ẵƽ𝔰ȉ𝚐ꞑ𝒾𝝿𝕘";
         ss.clear();
         ss.str(uc8);
+        str = prototype;
         str.assign(std::istream_iterator<uchar>{ss}, std::istream_iterator<uchar>{});
         QCOMPARE(str, uc8);
 
         ss.clear();
         const char sc8[] = "𓁇ख़ॵ௵";
         ss.str(sc8);
+        str = prototype;
         str.assign(std::istream_iterator<signed char>{ss}, std::istream_iterator<signed char>{});
         QCOMPARE(str, sc8);
 
@@ -3922,7 +4054,7 @@ void tst_QString::assign()
     }
     // Test chaining
     {
-        QString str;
+        str = prototype;
         QString tstr = u"TEST DATA"_s;
         str.assign(tstr.begin(), tstr.end()).assign({"Hello World!"}).assign(5, u'T');
         QCOMPARE(str, u"TTTTT");
@@ -7009,6 +7141,30 @@ void tst_QString::arg_negative_tests()
     static_assert(!arg_compiles_v<QString, Wrapper<char16_t>>);
 }
 
+void tst_QString::arg_overflow()
+{
+    if constexpr (sizeof(qsizetype) != sizeof(int)) // 64-bit
+        QSKIP("This test doesn't add value on 64-bit platforms"); // just allocates lots of RAM
+
+    // one replacement, but field width blows it up:
+    QVERIFY_THROWS_EXCEPTION(std::bad_alloc, (void)u"123%1"_s.arg(4.0, INT_MAX - 2));
+
+    // multi-arg
+    //
+    // n = √(INT_MAX) + 1 minimizes the cumulative size of inputs such that n² > INT_MAX:
+    const auto n = int(std::sqrt(INT_MAX)) + 1;
+    QString format = u"%1%2"_s.repeated((n + 1) / 2); // ceil(n/2)
+    {
+        const QString arg1 = u"a"_s.repeated(n);
+        const QString arg2 = u"b"_s.repeated(n);
+        QVERIFY_THROWS_EXCEPTION(std::bad_alloc, (void)format.arg(arg1, arg2));
+    }
+
+    // lots of escapes × long field width:
+    format.replace(u'2', u'1');
+    QVERIFY_THROWS_EXCEPTION(std::bad_alloc, (void)format.arg(4.0, 2 * n));
+}
+
 void tst_QString::number()
 {
     QCOMPARE(QString::number(int(0)), QLatin1String("0"));
@@ -8724,75 +8880,113 @@ void tst_QString::repeatedSignature() const
 
 void tst_QString::repeated() const
 {
+    using S = QString::size_type;
     QFETCH(QString, string);
     QFETCH(QString, expected);
-    QFETCH(int, count);
+    QFETCH(const bool, throws);
+    QFETCH(const S, count);
 
-    QCOMPARE(string.repeated(count), expected);
+    auto test = [&] {
+        QCOMPARE(string.repeated(count), expected);
+    };
+    if (throws)
+        QVERIFY_THROWS_EXCEPTION(std::bad_alloc, test());
+    else
+        test();
 }
 
 void tst_QString::repeated_data() const
 {
+    using S = QString::size_type;
     QTest::addColumn<QString>("string" );
     QTest::addColumn<QString>("expected" );
-    QTest::addColumn<int>("count" );
+    QTest::addColumn<bool>("throws");
+    QTest::addColumn<S>("count" );
+
+    constexpr bool DoesNotThrow = false;
+    constexpr bool Throws = true;
 
     /* Empty strings. */
     QTest::newRow("data1")
         << QString()
         << QString()
-        << 0;
+        << DoesNotThrow
+        << S{0};
 
     QTest::newRow("data2")
         << QString()
         << QString()
-        << -1004;
+        << DoesNotThrow
+        << S{-1004};
 
     QTest::newRow("data3")
         << QString()
         << QString()
-        << 1;
+        << DoesNotThrow
+        << S{1};
 
     QTest::newRow("data4")
         << QString()
         << QString()
-        << 5;
+        << DoesNotThrow
+        << S{5};
 
     /* On simple string. */
     QTest::newRow("data5")
         << QString(QLatin1String("abc"))
         << QString()
-        << -1004;
+        << DoesNotThrow
+        << S{-1004};
 
     QTest::newRow("data6")
         << QString(QLatin1String("abc"))
         << QString()
-        << -1;
+        << DoesNotThrow
+        << S{-1};
 
     QTest::newRow("data7")
         << QString(QLatin1String("abc"))
         << QString()
-        << 0;
+        << DoesNotThrow
+        << S{0};
 
     QTest::newRow("data8")
         << QString(QLatin1String("abc"))
         << QString(QLatin1String("abc"))
-        << 1;
+        << DoesNotThrow
+        << S{1};
 
     QTest::newRow("data9")
         << QString(QLatin1String("abc"))
         << QString(QLatin1String("abcabc"))
-        << 2;
+        << DoesNotThrow
+        << S{2};
 
     QTest::newRow("data10")
         << QString(QLatin1String("abc"))
         << QString(QLatin1String("abcabcabc"))
-        << 3;
+        << DoesNotThrow
+        << S{3};
 
     QTest::newRow("data11")
         << QString(QLatin1String("abc"))
         << QString(QLatin1String("abcabcabcabc"))
-        << 4;
+        << DoesNotThrow
+        << S{4};
+
+    // size() * times overflows:
+    QTest::newRow("overflow-in-mul")
+        << QString(1024, u'a')
+        << QString() // not checked
+        << Throws
+        << (std::numeric_limits<S>::max)() / 2;
+
+    // size() * times doesn't overflow, but can't alloc this much memory
+    QTest::newRow("oversized-alloc")
+        << QString(2, u'a')
+        << QString() // not checked
+        << Throws
+        << (std::numeric_limits<S>::max)() / 4;
 }
 
 void tst_QString::arg_locale()
