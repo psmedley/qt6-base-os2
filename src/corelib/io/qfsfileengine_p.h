@@ -24,7 +24,7 @@
 
 #include <optional>
 
-#ifdef Q_OS_UNIX
+#ifdef Q_OS_UNIXLIKE
 #include <sys/types.h> // for mode_t
 #endif
 
@@ -218,7 +218,7 @@ public:
         return (openMode & QFile::WriteOnly) && !(openMode & QFile::ExistingOnly);
     }
 
-#if defined(Q_OS_UNIX)
+#if defined(Q_OS_UNIXLIKE)
     /*!
         \internal
 
@@ -249,7 +249,7 @@ public:
 #  endif
         return oflags;
     }
-#endif // Q_OS_UNIX
+#endif // Q_OS_UNIXLIKE
 
 protected:
     QFSFileEnginePrivate(QAbstractFileEngine *q);
