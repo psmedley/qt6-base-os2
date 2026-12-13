@@ -87,6 +87,14 @@ QLockFile::LockError QLockFilePrivate::tryLock_sys(const QLockFilePrivate::LockF
     return error;
 }
 
+int QLockFilePrivate::openNewFileDescriptor(const QString &fileName)
+{
+    // Used to read the lock information. The owner holds the file with SH_DENYWR (see
+    // tryLock_sys), so we must not deny anything ourselves. Open in binary mode to get the
+    // contents unchanged.
+    return sopen(QFile::encodeName(fileName).constData(), O_RDONLY | O_BINARY, SH_DENYNO);
+}
+
 bool QLockFilePrivate::removeStaleLock()
 {
     // QFile::remove fails on OS/2 if the other process is still using the file, so it's not stale.
