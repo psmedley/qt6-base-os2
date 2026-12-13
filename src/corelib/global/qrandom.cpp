@@ -42,6 +42,8 @@
 extern "C" {
 DECLSPEC_IMPORT BOOLEAN WINAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
 }
+#elif defined(Q_OS_OS2)
+#  include <qt_os2.h>
 #endif
 
 // This file is too low-level for regular Q_ASSERT (the logging framework may
@@ -223,7 +225,7 @@ static void fallback_update_seed(unsigned value)
     seed.fetchAndXorRelaxed(value);
 }
 
-#if !QT_CONFIG(randomgenerator_disable_fallback)
+#if !QT_CONFIG(randomgenerator_disable_fallback) && !defined(Q_OS_OS2)
 Q_CONSTINIT static std::once_flag fallbackFillWarningFlag;
 #endif
 
@@ -265,6 +267,9 @@ static void fallback_fill(quint32 *ptr, qsizetype left) noexcept
 
     Q_ASSERT(left);
 
+#ifndef Q_OS_OS2
+    // OS/2 has no system random source, so the fallback is the normal path
+    // there; don't warn about it.
     std::call_once(fallbackFillWarningFlag, [left] {
         fprintf(stderr,
                 "QRandomGenerator: falling back to unsafe PRNG to initialize %lld element(s).\n"
@@ -272,6 +277,7 @@ static void fallback_fill(quint32 *ptr, qsizetype left) noexcept
                 "fallback and terminate the application.\n", qlonglong(left));
         fflush(stderr);
     });
+#endif
 
     *end++ = foldPointer(quintptr(&seed));          // 1: variable in this library/executable's .data
     *end++ = foldPointer(quintptr(&scratch));       // 2: variable in the stack
@@ -285,6 +291,25 @@ static void fallback_fill(quint32 *ptr, qsizetype left) noexcept
 
     if (quint32 v = seed.loadRelaxed())
         *end++ = v; // 6
+
+#ifdef Q_OS_OS2
+    // Some more per-process and timing entropy (getauxval below isn't available)
+    QWORD tmr;
+    if (DosTmrQueryTime(&tmr) == NO_ERROR) {
+        *end++ = quint32(tmr.ulLo);     // 7: high-resolution timer
+        *end++ = quint32(tmr.ulHi);     // 8
+    }
+    PTIB ptib = nullptr;
+    PPIB ppib = nullptr;
+    DosGetInfoBlocks(&ptib, &ppib);
+    if (ppib)
+        *end++ = quint32(ppib->pib_ulpid);  // 9: process ID
+    if (ptib && ptib->tib_ptib2)
+        *end++ = quint32(ptib->tib_ptib2->tib2_ultid); // 10: thread ID
+    ULONG msCount = 0;
+    if (DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &msCount, sizeof(msCount)) == NO_ERROR)
+        *end++ = quint32(msCount);      // 11: ms since boot
+#endif
 
 #if QT_CONFIG(getauxval)
     // works on Linux -- all modern libc have getauxval
