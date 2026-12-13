@@ -45,6 +45,7 @@
 #ifdef Q_OS_OS2
 #include <unicode/ucnv.h>
 #include <QtCore/qvarlengtharray.h>
+#include <climits> // INT_MAX
 #endif // Q_OS_OS2
 
 #include <array>
