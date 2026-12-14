@@ -117,6 +117,9 @@ public:
     void handleWheel(ULONG msg, MPARAM mp1, MPARAM mp2);
     bool handleWmChar(MPARAM mp1, MPARAM mp2);
     bool handleWmTranslateAccel(MPARAM mp1, MPARAM mp2);
+    MRESULT handleWmQueryConvertPos(MPARAM mp1);
+    void handleWmImeNotify(MPARAM mp1);
+    bool handleWmImeRequest(MPARAM mp1, MPARAM mp2);
 
     static QOS2Window *PlatformWindow(HWND hwnd) { return sKnownWindows.value(hwnd); }
 

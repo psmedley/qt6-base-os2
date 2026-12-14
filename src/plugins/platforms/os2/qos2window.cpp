@@ -38,6 +38,7 @@
 ****************************************************************************/
 
 #include "qos2window.h"
+#include "qos2inputcontext.h"
 #include "qos2integration.h"
 #include "qos2keymapper.h"
 #include "qos2screen.h"
@@ -157,6 +158,15 @@ MRESULT EXPENTRY QtWindowProc(HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2)
                 if (that->handleWmChar(mp1, mp2)) return (MRESULT)TRUE;
                 break;
             case WM_TRANSLATEACCEL: return (MRESULT)that->handleWmTranslateAccel(mp1, mp2);
+            case WM_QUERYCONVERTPOS: return that->handleWmQueryConvertPos(mp1);
+            case WM_IMENOTIFY:
+                // Do not consume WM_IMENOTIFY (especially IMN_STARTCONVERSION),
+                // otherwise WM_QUERYCONVERTPOS does not work.
+                that->handleWmImeNotify(mp1);
+                break;
+            case WM_IMEREQUEST:
+                if (that->handleWmImeRequest(mp1, mp2)) return (MRESULT)TRUE;
+                break;
             default: break;
             }
         }
@@ -1540,5 +1550,48 @@ QDebug operator<<(QDebug d, const QOS2Window *window)
     return d;
 }
 #endif // QT_NO_DEBUG_STREAM
+
+static QOS2InputContext *os2InputContext()
+{
+    return qobject_cast<QOS2InputContext *>(QOS2Integration::instance()->inputContext());
+}
+
+MRESULT QOS2Window::handleWmQueryConvertPos(MPARAM mp1)
+{
+    // IME conversion window position request: use the cursor rectangle of the
+    // focus object or the lower left corner of the window if there is none.
+    PRECTL prcl = (PRECTL)mp1;
+    memset(prcl, 0xFF, sizeof(RECTL));
+    prcl->xLeft = 0;
+    prcl->yBottom = 0;
+
+    QOS2InputContext::cursorRectangle(mHwnd, prcl);
+
+    qCDebug(lcQpaInputMethods) << this << prcl->xLeft << prcl->yBottom << prcl->xRight << prcl->yTop;
+
+    return (MRESULT)QCP_CONVERT;
+}
+
+void QOS2Window::handleWmImeNotify(MPARAM mp1)
+{
+    QOS2InputContext *ic = os2InputContext();
+    if (!ic)
+        return;
+
+    switch (LONGFROMMP(mp1)) {
+    case IMN_STARTCONVERSION: ic->startComposition(mHwnd); break;
+    case IMN_ENDCONVERSION: ic->endComposition(mHwnd); break;
+    default: break;
+    }
+}
+
+bool QOS2Window::handleWmImeRequest(MPARAM mp1, MPARAM mp2)
+{
+    QOS2InputContext *ic = os2InputContext();
+    if (!ic || LONGFROMMP(mp1) != IMR_CONVRESULT)
+        return false;
+
+    return ic->composition(mHwnd, LONGFROMMP(mp2));
+}
 
 QT_END_NAMESPACE

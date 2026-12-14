@@ -54,6 +54,8 @@ public:
     explicit QOS2Integration(const QStringList &paramList);
     virtual ~QOS2Integration();
 
+    void initialize() override;
+
     bool hasCapability(QPlatformIntegration::Capability cap) const override;
 
     QPlatformWindow *createPlatformWindow(QWindow *window) const override;
@@ -65,6 +67,8 @@ public:
 #endif
 
     QPlatformFontDatabase *fontDatabase() const override;
+
+    QPlatformInputContext *inputContext() const override;
 
     QStringList themeNames() const override;
     QPlatformTheme *createPlatformTheme(const QString &name) const override;
@@ -103,6 +107,8 @@ private:
     // QFontconfigDatabase::setupFontEngine), so we must provide one even though OS/2 doesn't
     // expose any native resources (the base class returns nullptr for all of them).
     QPlatformNativeInterface *mNativeInterface = nullptr;
+
+    QPlatformInputContext *mInputContext = nullptr;
 
     static QOS2Integration * sInstance;
 };
