@@ -40,6 +40,7 @@
 #include "qos2integration.h"
 
 #include "qos2backingstore.h"
+#include "qos2inputcontext.h"
 #include "qos2keymapper.h"
 #include "qos2screen.h"
 #include "qos2services.h"
@@ -50,6 +51,7 @@
 #include "qos2clipboard.h"
 #endif
 
+#include <qpa/qplatforminputcontextfactory_p.h>
 #include <qpa/qplatformnativeinterface.h>
 #include <qpa/qwindowsysteminterface.h>
 
@@ -99,6 +101,8 @@ QOS2Integration::QOS2Integration(const QStringList &paramList)
 
 QOS2Integration::~QOS2Integration()
 {
+    delete mInputContext;
+
     delete mKeyMapper;
 
 #if QT_CONFIG(clipboard)
@@ -111,6 +115,15 @@ QOS2Integration::~QOS2Integration()
     delete mFontDatabase;
 
     sInstance = nullptr;
+}
+
+void QOS2Integration::initialize()
+{
+    const QStringList icStrs = QPlatformInputContextFactory::requested();
+    if (icStrs.isEmpty())
+        mInputContext = new QOS2InputContext;
+    else
+        mInputContext = QPlatformInputContextFactory::create(icStrs);
 }
 
 bool QOS2Integration::hasCapability(QPlatformIntegration::Capability cap) const
@@ -151,6 +164,11 @@ QPlatformFontDatabase *QOS2Integration::fontDatabase() const
     }
 
     return mFontDatabase;
+}
+
+QPlatformInputContext *QOS2Integration::inputContext() const
+{
+    return mInputContext;
 }
 
 QStringList QOS2Integration::themeNames() const

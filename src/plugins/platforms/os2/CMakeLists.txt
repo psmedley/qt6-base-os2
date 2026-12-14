@@ -14,6 +14,7 @@ qt_internal_add_plugin(QOS2IntegrationPlugin
         qos2clipboard.cpp
         qos2context.cpp
         qos2cursor.cpp
+        qos2inputcontext.cpp
         qos2integration.cpp
         qos2keymapper.cpp
         qos2mime.cpp
