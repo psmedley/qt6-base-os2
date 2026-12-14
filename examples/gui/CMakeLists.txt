@@ -6,4 +6,7 @@ if(NOT TARGET Qt6::Gui)
 endif()
 add_subdirectory(platform)
 qt_internal_add_example(rasterwindow)
-qt_internal_add_example(rhiwindow)
+# QRhi needs OpenGL, Vulkan, Direct3D or Metal; OS/2 has none of them
+if(NOT OS2)
+    qt_internal_add_example(rhiwindow)
+endif()
