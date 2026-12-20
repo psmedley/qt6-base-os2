@@ -8,7 +8,9 @@
 
 #include <QtTest/private/qemulationdetector_p.h>
 
+#ifndef Q_OS_OS2 // the OS/2 C library has no <fenv.h>
 #include <fenv.h>
+#endif
 
 // Test proper handling of floating-point types
 class tst_float: public QObject
@@ -151,8 +153,10 @@ static void nonFinite_data(F zero, F one)
 
 tst_float::tst_float()
 {
+#ifndef Q_OS_OS2
     fenv_t env;
     feholdexcept(&env);     // ensure that we don't consume exceptions
+#endif
 }
 
 void tst_float::doubleComparisons() const
