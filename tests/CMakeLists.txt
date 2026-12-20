@@ -19,6 +19,17 @@ if(QT_BUILD_STANDALONE_TESTS)
     qt_find_package(WrapOpenSSL MODULE PROVIDED_TARGETS WrapOpenSSL::WrapOpenSSL)
     qt_find_package(WrapOpenSSLHeaders MODULE PROVIDED_TARGETS WrapOpenSSLHeaders::WrapOpenSSLHeaders)
 endif()
+# Some tests (e.g. tst_qrangemodel, tst_qvariant) instantiate so many templates that a 32-bit
+# GCC runs out of address space compiling them. Make GCC's garbage collector run more often: in
+# a measurement on tst_qrangemodel this lowered the compiler's peak memory by about 35%, for
+# about 70% more compile time. Lowering the optimization level barely helped.
+if(OS2 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:--param ggc-min-expand=10>"
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:--param ggc-min-heapsize=16384>"
+    )
+endif()
+
 qt_build_tests()
 
 if(QT_FEATURE_test_squish)
