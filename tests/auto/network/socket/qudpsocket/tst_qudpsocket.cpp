@@ -35,10 +35,13 @@
 #if defined(Q_OS_LINUX)
 #define SHOULD_CHECK_SYSCALL_SUPPORT
 #endif
-#ifdef Q_OS_UNIX
+#ifdef Q_OS_UNIXLIKE
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <errno.h>
+#ifdef Q_OS_OS2
+#include <unistd.h> // close()
+#endif
 #else
 #include <winsock2.h>
 #include <ws2tcpip.h>
