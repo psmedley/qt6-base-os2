@@ -27,7 +27,7 @@
 #  include <QtNetwork/QSslSocket>
 #endif
 
-#ifdef Q_OS_UNIX
+#ifdef Q_OS_UNIXLIKE
 #  include <QtCore/QFile>
 #else
 #  include <winsock2.h>
