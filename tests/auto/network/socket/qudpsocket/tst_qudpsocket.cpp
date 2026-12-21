@@ -367,6 +367,9 @@ void tst_QUdpSocket::setSocketDescriptor_data()
     QTest::newRow("ipv4") << QAbstractSocket::IPv4Protocol;
 
     bool hasIPv6 = true;
+#ifdef Q_OS_OS2
+    hasIPv6 = false; // the OS/2 TCP/IP stack has no IPv6
+#endif
 #if defined(PF_INET6) && defined(Q_OS_UNIX)
     if (int fd = socket(PF_INET6, SOCK_DGRAM, 0); fd >= 0)
         close(fd);
@@ -411,7 +414,7 @@ void tst_QUdpSocket::setSocketDescriptor()
         if (getsockname(descriptor, reinterpret_cast<sockaddr *>(&addr), &len) < 0)
             QSKIP("Could not get local IPv4 port number");
         port = qFromBigEndian(addr.sin_port);
-#ifdef PF_INET6
+#if defined(PF_INET6) && !defined(Q_OS_OS2) // no sockaddr_in6 on OS/2
     } else {
 #  ifdef IPV6_V6ONLY
         int v6only = protocol == QAbstractSocket::IPv6Protocol;
