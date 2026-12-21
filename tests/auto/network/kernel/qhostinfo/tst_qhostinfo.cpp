@@ -366,7 +366,9 @@ static QStringList reverseLookupHelper(const QString &ip)
     union qt_sockaddr {
         sockaddr a;
         sockaddr_in a4;
+#ifndef Q_OS_OS2 // no IPv6 on OS/2
         sockaddr_in6 a6;
+#endif
     } sa = {};
 
     QHostAddress addr(ip);
@@ -374,6 +376,11 @@ static QStringList reverseLookupHelper(const QString &ip)
         qWarning("Could not parse IP address: %ls", qUtf16Printable(ip));
         return results;
     }
+
+#ifdef Q_OS_OS2
+    if (addr.protocol() != QAbstractSocket::IPv4Protocol)
+        return results; // no IPv6 on OS/2, so the IPv6 rows are left out
+#endif
 
     // from qnativesocketengine_p.h:
     QT_SOCKLEN_T len = setSockaddr(&sa.a, addr, /*port = */ 0);
