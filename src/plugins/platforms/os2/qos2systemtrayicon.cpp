@@ -32,7 +32,7 @@
 
 QT_BEGIN_NAMESPACE
 
-Q_LOGGING_CATEGORY(lcQpaOS2TrayIcon, "qt.qpa.trayicon")
+Q_LOGGING_CATEGORY(lcQpaOS2TrayIcon, "qt.qpa.trayicon", QtWarningMsg)
 
 // ---------------------------------------------------------------------------
 // The xsystray API (Extended system tray widget for XCenter/eCenter by
