@@ -56,6 +56,10 @@ public:
 
     static const char *name() { return "os2"; }
 
+#if QT_CONFIG(systemtrayicon)
+    QPlatformSystemTrayIcon *createPlatformSystemTrayIcon() const override;
+#endif
+
 private:
     void refresh() { refreshPalettes(); refreshFonts(); }
     void clearPalettes();

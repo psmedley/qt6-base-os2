@@ -34,3 +34,7 @@ qt_internal_add_plugin(QOS2IntegrationPlugin
         Qt::GuiPrivate
 )
 
+qt_internal_extend_target(QOS2IntegrationPlugin CONDITION QT_FEATURE_systemtrayicon
+    SOURCES
+        qos2systemtrayicon.cpp qos2systemtrayicon.h
+)
