@@ -42,6 +42,9 @@
 #include "qos2theme.h"
 
 #include "qos2context.h"
+#if QT_CONFIG(systemtrayicon)
+#include "qos2systemtrayicon.h"
+#endif
 
 #include <qpa/qplatformdialoghelper.h>
 
@@ -166,6 +169,13 @@ QOS2Theme::QOS2Theme()
     std::fill(mPalettes, mPalettes + NPalettes, static_cast<QPalette *>(0));
     refresh();
 }
+
+#if QT_CONFIG(systemtrayicon)
+QPlatformSystemTrayIcon *QOS2Theme::createPlatformSystemTrayIcon() const
+{
+    return new QOS2SystemTrayIcon;
+}
+#endif
 
 QOS2Theme::~QOS2Theme()
 {
