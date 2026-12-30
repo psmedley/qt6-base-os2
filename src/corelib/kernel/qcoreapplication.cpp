@@ -180,7 +180,7 @@ QString QCoreApplicationPrivate::appVersion() const
     applicationVersion = infoDictionaryStringProperty(QStringLiteral("CFBundleVersion"));
 #  elif defined(Q_OS_OS2)
     // ### TODO use module DESCRIPTION string etc.
-#elif defined(Q_OS_ANDROID)
+#elif defined(Q_OS_ANDROID) && !defined(QT_BOOTSTRAPPED)
     QJniObject context(QNativeInterface::QAndroidApplication::context());
     if (context.isValid()) {
         QJniObject pm = context.callObjectMethod(
@@ -894,7 +894,7 @@ void Q_TRACE_INSTRUMENT(qtcore) QCoreApplicationPrivate::init()
     if (!coreappdata()->applicationVersionSet)
         coreappdata()->applicationVersion = appVersion();
 
-#if defined(Q_OS_ANDROID)
+#if defined(Q_OS_ANDROID) && !defined(QT_BOOTSTRAPPED)
     // We've deferred initializing the logging registry due to not being
     // able to guarantee that logging happened on the same thread as the
     // Qt main thread, but now that the Qt main thread is set up, we can
@@ -2592,7 +2592,7 @@ QString QCoreApplication::applicationFilePath()
 
     Returns the current process ID for the application.
 */
-qint64 QCoreApplication::applicationPid()
+qint64 QCoreApplication::applicationPid() noexcept
 {
 #if defined(Q_OS_WIN)
     return GetCurrentProcessId();
@@ -2997,7 +2997,7 @@ void QCoreApplication::requestPermission(const QPermission &requestedPermission,
         }
 
     private:
-        QtPrivate::SlotObjSharedPtr slotObject;
+        QtPrivate::SlotObjUniquePtr slotObject;
         QPointer<const QObject> context;
     };
 
