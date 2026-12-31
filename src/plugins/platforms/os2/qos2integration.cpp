@@ -159,7 +159,7 @@ QPlatformFontDatabase *QOS2Integration::fontDatabase() const
 #if QT_CONFIG(fontconfig)
         const_cast <QPlatformFontDatabase * &> (mFontDatabase) = new QGenericUnixFontDatabase;
 #else
-        mFontDatabase = QPlatformIntegration::fontDatabase();
+        const_cast <QPlatformFontDatabase * &> (mFontDatabase) = new QFreeTypeFontDatabase;
 #endif
     }
 
