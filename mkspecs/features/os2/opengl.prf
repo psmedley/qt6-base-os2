@@ -1,0 +1,7 @@
+QT_FOR_CONFIG += gui
+
+# With dynamic OpenGL (OSMesa8.dll) there is nothing to link
+!qtConfig(dynamicgl) {
+    QMAKE_LIBS += $$QMAKE_LIBS_OPENGL
+    QMAKE_LFLAGS += $$QMAKE_LFLAGS_OPENGL
+}

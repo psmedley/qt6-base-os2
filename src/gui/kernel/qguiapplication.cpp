@@ -205,6 +205,10 @@ Q_CONSTINIT QInputDeviceManager *QGuiApplicationPrivate::m_inputDeviceManager = 
 Q_CONSTINIT qreal QGuiApplicationPrivate::m_maxDevicePixelRatio = 0.0;
 Q_CONSTINIT QBasicAtomicInt QGuiApplicationPrivate::m_primaryScreenDpis = Q_BASIC_ATOMIC_INITIALIZER(0);
 
+#if !defined(QT_NO_OPENGL) && defined(Q_OS_OS2)
+Q_CONSTINIT bool QGuiApplicationPrivate::ownGlobalShareContext = false;
+#endif
+
 Q_CONSTINIT static qreal fontSmoothingGamma = 1.7;
 
 Q_CONSTINIT bool QGuiApplicationPrivate::quitOnLastWindowClosed = true;
@@ -1850,6 +1854,7 @@ QGuiApplicationPrivate::~QGuiApplicationPrivate()
 
 #ifndef QT_NO_OPENGL
     if (ownGlobalShareContext) {
+        ownGlobalShareContext = false;
         delete qt_gl_global_share_context();
         qt_gl_set_global_share_context(nullptr);
     }

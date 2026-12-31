@@ -345,7 +345,12 @@ public:
     static QThreadPool *qtGuiThreadPool();
 
 #ifndef QT_NO_OPENGL
+#ifdef Q_OS_OS2
+    // Static, so that the members of QApplicationPrivate stay where they are in a Qt without OpenGL
+    static bool ownGlobalShareContext;
+#else
     bool ownGlobalShareContext = false;
+#endif
 #endif
 
     void _q_updatePrimaryScreenDpis();

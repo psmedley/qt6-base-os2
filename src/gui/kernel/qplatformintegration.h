@@ -117,7 +117,7 @@ public:
     virtual QPlatformWindow *createPlatformWindow(QWindow *window) const = 0;
     virtual QPlatformWindow *createForeignWindow(QWindow *, WId) const { return nullptr; }
     virtual QPlatformBackingStore *createPlatformBackingStore(QWindow *window) const = 0;
-#ifndef QT_NO_OPENGL
+#if !defined(QT_NO_OPENGL) && !defined(Q_OS_OS2)
     virtual QPlatformOpenGLContext *createPlatformOpenGLContext(QOpenGLContext *context) const;
 #endif
     virtual QPlatformSharedGraphicsCache *createPlatformSharedGraphicsCache(const char *cacheId) const;
@@ -197,7 +197,7 @@ public:
 
     virtual void sync();
 
-#ifndef QT_NO_OPENGL
+#if !defined(QT_NO_OPENGL) && !defined(Q_OS_OS2)
     virtual QOpenGLContext::OpenGLModuleType openGLModuleType();
 #endif
     virtual void setApplicationIcon(const QIcon &icon) const;
@@ -208,6 +208,13 @@ public:
 
 #if QT_CONFIG(vulkan) || defined(Q_QDOC)
     virtual QPlatformVulkanInstance *createPlatformVulkanInstance(QVulkanInstance *instance) const;
+#endif
+
+#if !defined(QT_NO_OPENGL) && defined(Q_OS_OS2)
+    // At the end, so that all others keep their places in the virtual table: DLLs that use this
+    // class and were built with a Qt without OpenGL (WebEngine) go on working.
+    virtual QPlatformOpenGLContext *createPlatformOpenGLContext(QOpenGLContext *context) const;
+    virtual QOpenGLContext::OpenGLModuleType openGLModuleType();
 #endif
 
     template <auto func, typename... Args>
