@@ -25,4 +25,5 @@ SUBDIRS       = \
 contains(DEFINES, QT_NO_CURSOR): SUBDIRS -= mainwindows
 !qtConfig(draganddrop): SUBDIRS -= draganddrop
 !qtConfig(animation): SUBDIRS -= animation
-os2: SUBDIRS -= rhi  # QRhiWidget needs a GPU graphics API, which OS/2 doesn't have
+# QRhiWidget needs a GPU API; on OS/2 only OpenGL is there
+os2:!qtConfig(opengl): SUBDIRS -= rhi
