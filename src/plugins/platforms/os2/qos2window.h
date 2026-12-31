@@ -95,6 +95,9 @@ public:
 
     void propagateSizeHints() override;
 
+    void requestUpdate() override;
+    void deliverUpdateRequest() override;
+
     inline bool testFlag(unsigned f) const { return (mFlags & f) != 0; }
     inline void setFlag(unsigned f) { mFlags |= f; }
     inline void clearFlag(unsigned f) { mFlags &= ~f; }
@@ -137,6 +140,7 @@ private:
     // may be positioned partially off-screen, e.g. below the bottom edge).
     SHORT normX = 0, normY = 0, normCX = 0, normCY = 0;
     bool mUtf8Titlebar = false;
+    qint64 mNextUpdate = 0; // see #requestUpdate, in ns
 
     static QHash<HWND, QOS2Window *> sKnownWindows;
 

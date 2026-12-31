@@ -44,6 +44,10 @@
 #include "qos2screen.h"
 
 #include <qpa/qwindowsysteminterface.h>
+#include <qpa/qplatformscreen.h>
+#include <qpa/qplatformwindow_p.h>
+
+#include <QtCore/QElapsedTimer>
 
 #include <QtGui/QGuiApplication>
 #include <QtGui/private/qos2guieventdispatcher_p.h>
@@ -612,6 +616,63 @@ void QOS2Window::initialize()
     setWindowState(w->windowStates());
 
     clearFlag(InInit);
+}
+
+// QOpenGLWindow and Qt Quick draw their next picture when the update request comes. The base class
+// uses a timer of 5 ms for it, but the clock of OS/2 ticks only every 31 ms, which would mean 31
+// pictures per second. For OpenGL windows, use a timer of 0 ms (it runs when there is no message to
+// process) and look at the time in #deliverUpdateRequest instead. This keeps a processor busy while
+// a window is animated, but only then. QT_QPA_UPDATE_IDLE_TIME switches back to the timer.
+static bool isPaced(const QOS2Window *w)
+{
+    static const bool useTimer = qEnvironmentVariableIsSet("QT_QPA_UPDATE_IDLE_TIME");
+    return !useTimer && w->window()->surfaceType() == QSurface::OpenGLSurface && w->isExposed();
+}
+
+// Pictures per second for the update requests of an OpenGL window: as many as the screen shows, 0 for
+// no limit. A program gets the latter with QSurfaceFormat::setSwapInterval(0) as on other systems.
+static qreal updateRate(const QOS2Window *w)
+{
+    static const bool isSet = qEnvironmentVariableIsSet("QT_OS2_OPENGL_FPS");
+    static const int fps = qEnvironmentVariableIntValue("QT_OS2_OPENGL_FPS");
+    if (isSet)
+        return fps;
+    if (w->window()->requestedFormat().swapInterval() == 0)
+        return 0;
+    const QPlatformScreen *s = w->screen();
+    return s && s->refreshRate() >= 30 ? s->refreshRate() : 60;
+}
+
+static qint64 nanoseconds()
+{
+    static const QElapsedTimer timer = [] { QElapsedTimer t; t.start(); return t; }();
+    return timer.nsecsElapsed();
+}
+
+void QOS2Window::requestUpdate()
+{
+    if (isPaced(this))
+        QPlatformWindow::d_ptr->updateTimer.start(0, Qt::PreciseTimer, window());
+    else
+        QPlatformWindow::requestUpdate();
+}
+
+void QOS2Window::deliverUpdateRequest()
+{
+    const qreal rate = isPaced(this) ? updateRate(this) : 0;
+    if (rate > 0) {
+        const qint64 interval = qint64(1000000000 / rate);
+        const qint64 now = nanoseconds();
+        // The second check is for a clock that was set back.
+        if (now < mNextUpdate && mNextUpdate - now <= interval) {
+            DosSleep(0); // let other threads run
+            QPlatformWindow::d_ptr->updateTimer.start(0, Qt::PreciseTimer, window());
+            return;
+        }
+        // Count from the planned time to keep the rate, but do not catch up after a break.
+        mNextUpdate = (now - mNextUpdate < interval ? mNextUpdate : now) + interval;
+    }
+    QPlatformWindow::deliverUpdateRequest();
 }
 
 void QOS2Window::setGeometry(const QRect &rect)
