@@ -599,6 +599,11 @@ QOS2Window::~QOS2Window()
 
 void QOS2Window::initialize()
 {
+    if (testFlag(GeometryChangedInCtor)) {
+        clearFlag(GeometryChangedInCtor);
+        QWindowSystemInterface::handleGeometryChange(window(), geometry());
+    }
+
     qCInfo(lcQpaWindows) << this;
 
     setFlag(InInit);
@@ -661,8 +666,13 @@ void QOS2Window::setGeometry(const QRect &rect)
 
         // If QWindow::handle is nullptr (e.g. when this call originates from our ctor), call
         // QPlatformWindow::setGeometry manually (see QWindowSystemInterface::handleGeometryChange).
-        if (Q_UNLIKELY(!window()->handle()))
+        // Qt hears of it in #initialize then: QOpenGLWindow creates its context in the first resize
+        // event and needs the handle for that.
+        if (Q_UNLIKELY(!window()->handle())) {
             QPlatformWindow::setGeometry(rect);
+            setFlag(GeometryChangedInCtor);
+            return;
+        }
         QWindowSystemInterface::handleGeometryChange(window(), rect);
     } else {
         WinSetWindowPos(mainHwnd(), NULLHANDLE, x, y, cx, cy, SWP_SIZE | SWP_MOVE);
@@ -1182,8 +1192,13 @@ void QOS2Window::handleWmWindowPosChanged(MPARAM mp1)
     if (oldGeo != newGeo) {
         // If QWindow::handle is nullptr (e.g. when this call originates from our ctor), call
         // QPlatformWindow::setGeometry manually (see QWindowSystemInterface::handleGeometryChange).
-        if (Q_UNLIKELY(!window()->handle()))
+        // Qt hears of it in #initialize then: QOpenGLWindow creates its context in the first resize
+        // event and needs the handle for that.
+        if (Q_UNLIKELY(!window()->handle())) {
             QPlatformWindow::setGeometry(newGeo);
+            setFlag(GeometryChangedInCtor);
+            return;
+        }
         QWindowSystemInterface::handleGeometryChange(window(), newGeo);
     }
 }

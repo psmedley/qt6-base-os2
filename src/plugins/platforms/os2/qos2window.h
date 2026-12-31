@@ -61,6 +61,7 @@ public:
         InInit = 0x8,
         InSetWindowState = 0x10,
         IsDesktop = 0x20, // mHwnd is HWND_DESKTOP's handle which we don't own
+        GeometryChangedInCtor = 0x40,
     };
 
     explicit QOS2Window(QWindow *window);
