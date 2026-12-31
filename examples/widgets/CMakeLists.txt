@@ -15,7 +15,7 @@ add_subdirectory(graphicsview)
 add_subdirectory(itemviews)
 add_subdirectory(layouts)
 add_subdirectory(painting)
-if(NOT OS2) # QRhiWidget needs a GPU graphics API, which OS/2 doesn't have
+if(NOT OS2 OR QT_FEATURE_opengl) # QRhiWidget needs a GPU API; on OS/2 only OpenGL is there
     add_subdirectory(rhi)
 endif()
 add_subdirectory(richtext)
