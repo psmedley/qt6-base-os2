@@ -50,6 +50,7 @@
 #define KL_LATIN     0x00000000
 #define KL_NATIONAL  0x00000001
 
+extern "C" {
 ULONG   APIENTRY WinSetKbdLayer     (HWND hwnd,
                                      ULONG idKbdLayer,
                                      ULONG flFlags);
@@ -60,6 +61,7 @@ ULONG   APIENTRY WinQueryKbdLayout  (HWND hwndDesktop);
 
 BOOL    APIENTRY WinSetKbdLayout    (HWND hwndDesktop,
                                      ULONG idKbdLayout);
+} // extern "C"
 
 // BIDI API ----------------------------------------------------------[ end ] --
 
