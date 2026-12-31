@@ -269,6 +269,7 @@ bool QNativeSocketEnginePrivate::createNewSocket(QAbstractSocket::SocketType soc
         return false;
     }
 
+#ifdef IPV6_V6ONLY
     // Attempt to enable dual-stack
     if (domain == AF_INET6) {
         const int ipv6only = 0;
@@ -282,6 +283,7 @@ bool QNativeSocketEnginePrivate::createNewSocket(QAbstractSocket::SocketType soc
         }
 #endif
     }
+#endif // IPV6_V6ONLY
 
 #if defined (QNATIVESOCKETENGINE_DEBUG)
     qDebug("QNativeSocketEnginePrivate::createNewSocket(%d, %d) == true",
