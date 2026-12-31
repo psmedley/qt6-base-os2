@@ -815,14 +815,14 @@ qt_feature("opengles32" PUBLIC
 )
 qt_feature("opengl-desktop"
     LABEL "Desktop OpenGL"
-    AUTODETECT NOT WIN32
+    AUTODETECT NOT WIN32 AND NOT OS2
     CONDITION ( WIN32 AND ( MSVC OR WrapOpenGL_FOUND ) ) OR ( NOT WATCHOS AND NOT WIN32 AND NOT WASM AND WrapOpenGL_FOUND )
     ENABLE INPUT_opengl STREQUAL 'desktop'
     DISABLE INPUT_opengl STREQUAL 'es2' OR INPUT_opengl STREQUAL 'dynamic' OR INPUT_opengl STREQUAL 'no'
 )
 qt_feature("opengl-dynamic"
     LABEL "Dynamic OpenGL"
-    CONDITION WIN32
+    CONDITION WIN32 OR OS2
     DISABLE INPUT_opengl STREQUAL 'no' OR INPUT_opengl STREQUAL 'desktop'
 )
 qt_feature("dynamicgl" PUBLIC

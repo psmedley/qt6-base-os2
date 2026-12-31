@@ -6,6 +6,7 @@
 #####################################################################
 
 qt_internal_add_module(OpenGLWidgets
+    OS2_SHORT_NAME "Qt6OGLWi"
     SOURCES
         qopenglwidget.cpp qopenglwidget.h
         qtopenglwidgetsglobal.h

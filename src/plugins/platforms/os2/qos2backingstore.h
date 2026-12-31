@@ -56,6 +56,7 @@ public:
     void flush(QWindow *window, const QRegion &region, const QPoint &offset) override;
     void resize(const QSize &size, const QRegion &staticContents) override;
     void beginPaint(const QRegion &region) override;
+    QImage toImage() const override { return mImage; } // for windows with OpenGL widgets
 
 private:
     QImage mImage;

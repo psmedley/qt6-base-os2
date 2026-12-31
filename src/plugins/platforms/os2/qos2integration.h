@@ -66,6 +66,12 @@ public:
     QPlatformClipboard *clipboard() const override;
 #endif
 
+#ifndef QT_NO_OPENGL
+    QPlatformOpenGLContext *createPlatformOpenGLContext(QOpenGLContext *context) const override;
+    QOpenGLContext::OpenGLModuleType openGLModuleType() override { return QOpenGLContext::LibGL; }
+#endif
+    QPlatformOffscreenSurface *createPlatformOffscreenSurface(QOffscreenSurface *surface) const override;
+
     QPlatformFontDatabase *fontDatabase() const override;
 
     QPlatformInputContext *inputContext() const override;

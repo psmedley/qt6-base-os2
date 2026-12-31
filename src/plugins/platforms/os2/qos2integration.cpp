@@ -40,6 +40,7 @@
 #include "qos2integration.h"
 
 #include "qos2backingstore.h"
+#include "qos2glcontext.h"
 #include "qos2inputcontext.h"
 #include "qos2keymapper.h"
 #include "qos2screen.h"
@@ -80,6 +81,16 @@ QOS2Integration::QOS2Integration(const QStringList &paramList)
     sInstance = this;
 
     Q_UNUSED(paramList);
+
+#ifndef QT_NO_OPENGL
+    // Qt Quick (and WebEngine on top of it) takes OpenGL as soon as Qt has it. Keep the software
+    // renderer that it had on OS/2 so far, until somebody asks for the other one.
+    if (qEnvironmentVariableIntValue("QT_OS2_QUICK_OPENGL") != 1
+        && !qEnvironmentVariableIsSet("QT_QUICK_BACKEND")
+        && !qEnvironmentVariableIsSet("QSG_RHI_BACKEND")) {
+        qputenv("QT_QUICK_BACKEND", "software");
+    }
+#endif
 
     // Make sure WM_PAINT/WM_SIZE etc. are handled synchronously.
     QWindowSystemInterface::setSynchronousWindowSystemEvents(true);
@@ -128,7 +139,41 @@ void QOS2Integration::initialize()
 
 bool QOS2Integration::hasCapability(QPlatformIntegration::Capability cap) const
 {
+#ifndef QT_NO_OPENGL
+    switch (cap) {
+    case QPlatformIntegration::OpenGL:
+    case QPlatformIntegration::RasterGLSurface:
+    case QPlatformIntegration::AllGLFunctionsQueryable:
+        return QOS2GLContext::isSupported();
+    case QPlatformIntegration::ThreadedOpenGL:
+        // Mesa can do it, but PM calls from threads without a message queue are not well tested.
+        return qEnvironmentVariableIntValue("QT_OS2_THREADED_OPENGL") == 1
+                && QOS2GLContext::isSupported();
+    default:
+        break;
+    }
+#endif
     return QPlatformIntegration::hasCapability(cap);
+}
+
+#ifndef QT_NO_OPENGL
+QPlatformOpenGLContext *QOS2Integration::createPlatformOpenGLContext(QOpenGLContext *context) const
+{
+    QOS2GLContext *platformContext = new QOS2GLContext(context);
+    if (platformContext->isValid())
+        return platformContext;
+    delete platformContext;
+    return nullptr;
+}
+#endif
+
+QPlatformOffscreenSurface *QOS2Integration::createPlatformOffscreenSurface(QOffscreenSurface *surface) const
+{
+#ifndef QT_NO_OPENGL
+    if (QOS2GLContext::isSupported())
+        return new QOS2OffscreenSurface(surface);
+#endif
+    return QPlatformIntegration::createPlatformOffscreenSurface(surface);
 }
 
 QPlatformWindow *QOS2Integration::createPlatformWindow(QWindow *window) const
